@@ -22,7 +22,7 @@ const identity = createProcessIdentity({
   platform: "darwin",
   uid: 501,
   gid: 20,
-  username: "zhiyangxu",
+  username: "devuser",
 });
 
 const policy = createProtectionPolicy({}, identity);
@@ -64,6 +64,9 @@ test("blocks direct PID signals through common wrappers and signal syntax", () =
     "2>/dev/null kill 29112",
     "sudo FOO=1 kill 29112",
     "env -S 'kill 29112'",
+    "env -S kill 29112",
+    "env -S 'kill -TERM' 29112",
+    "env --split-string='kill' 29112",
     "{ kill 29112; }",
   ]) assert.equal(blocked(command), true, command);
 });
@@ -98,7 +101,7 @@ test("blocks DSH name selectors but permits a child-only pkill selector", () => 
     "killall node",
     "killall dsh",
     "killall -r 'node|dsh'",
-    "killall -u zhiyangxu",
+    "killall -u devuser",
   ]) assert.equal(blocked(command), true, command);
   assert.equal(blocked("pkill -P 29112 next"), false);
   assert.equal(blocked("pkill -P 29112 node"), false);
@@ -107,7 +110,7 @@ test("blocks DSH name selectors but permits a child-only pkill selector", () => 
   assert.equal(blocked("pkill -x no"), false);
   assert.equal(blocked("pkill -u somebody-else node"), false);
   assert.equal(blocked("killall -d node"), false);
-  assert.equal(blocked("killall -d -u zhiyangxu"), false);
+  assert.equal(blocked("killall -d -u devuser"), false);
 });
 
 test("blocks dynamic xargs selectors for the host PID, DSH name, and web port", () => {
@@ -117,8 +120,12 @@ test("blocks dynamic xargs selectors for the host PID, DSH name, and web port", 
     "lsof -ti :3080 | xargs kill -9",
     "kill $(pgrep -f 'dsh web')",
     "kill $(ps -o ppid= -p $$)",
+    "printf 29112 | xargs sh -c 'kill \"$0\"'",
+    "find /tmp -exec kill 29112 ';'",
   ]) assert.equal(blocked(command), true, command);
   assert.equal(blocked("lsof -ti :3000 | xargs kill"), false);
+  assert.equal(blocked("printf 29112 | xargs echo kill"), false);
+  assert.equal(blocked("p=29112; p=123; kill \"$p\""), false);
 });
 
 test("blocks literal embedded process APIs", () => {
@@ -131,17 +138,41 @@ test("blocks literal embedded process APIs", () => {
     "pwsh -c 'spps 29112'",
     "cmd.exe /c taskkill /PID 29112 /F",
     "taskkill /PID 29112 /F",
+    "node -e 'process.kill(-1)'",
+    "python3 -c 'import os; os.kill(-1, 15)'",
+    "ruby -e 'Process.kill(\"TERM\", -1)'",
+    "php -r 'posix_kill(-1, 15);'",
   ]) assert.equal(blocked(command), true, command);
   assert.equal(blocked("node -e 'process.kill(29112, 0)'"), false);
   assert.equal(blocked("node -e 'process.kill(51858, `SIGTERM`)'"), false);
   assert.equal(blocked("node -e 'process.kill(29112, 0); process.kill(29112)'"), true);
+  assert.equal(blocked("node -e 'process.kill(-1, 0)'"), false);
+  assert.equal(blocked("python3 -c 'import os; os.kill(-1, 0)'"), false);
   assert.equal(blocked("echo 'process.kill(29112)'"), false);
   assert.equal(blocked("true # process.kill(29112)"), false);
+});
+
+test("protects a host process group that differs from the host PID", () => {
+  const groupedIdentity = createProcessIdentity({ ...identity, pgid: 27_777 });
+  const groupedPolicy = createProtectionPolicy({}, groupedIdentity);
+  for (const command of [
+    "node -e 'process.kill(-27777)'",
+    "python3 -c 'import os; os.killpg(27777, 15)'",
+    "php -r 'posix_kill(-27777, 15);'",
+  ]) assert.equal(blocked(command, groupedPolicy), true, command);
+  assert.equal(blocked("node -e 'process.kill(-27777, 0)'", groupedPolicy), false);
+  assert.equal(blocked("python3 -c 'import os; os.killpg(27777, 0)'", groupedPolicy), false);
+  assert.equal(blocked("php -r 'posix_kill(-27777, 0);'", groupedPolicy), false);
 });
 
 test("recurses into shell -c and eval without blocking inert text", () => {
   assert.equal(blocked("bash -c 'kill 29112'"), true);
   assert.equal(blocked("bash -lc 'kill 29112'"), true);
+  assert.equal(blocked("bash -c 'kill \"$1\"' _ 29112"), true);
+  assert.equal(blocked("bash -c 'kill \"$0\"' 29112"), true);
+  assert.equal(blocked("bash -c 'kill \"$@\"' _ 29112"), true);
+  assert.equal(blocked("bash -c 'kill -0 \"$1\"' _ 29112"), false);
+  assert.equal(blocked("bash -c 'kill \"$1\"' _ 51858"), false);
   assert.equal(blocked("eval 'kill $PPID'"), true);
   assert.equal(blocked("echo 'kill 29112'"), false);
   assert.equal(blocked("printf '%s\\n' 'pkill -f dsh'"), false);

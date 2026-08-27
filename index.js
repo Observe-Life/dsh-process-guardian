@@ -645,6 +645,30 @@ function explicitProtectedSelector(text, policy) {
     || containsParentDiscovery(text);
 }
 
+function containsProtectedGroupLiteral(text, policy) {
+  return policy.protectedPgids.some((pgid) => new RegExp(`(^|[^0-9])-?${pgid}([^0-9]|$)`).test(text));
+}
+
+function zeroSignalExpression(value) {
+  return typeof value === "string" && /^(?:0|["']0["'])$/.test(value.trim());
+}
+
+function pidExpressionSelectsHost(value, policy) {
+  const trimmed = String(value).trim();
+  const numeric = numericToken(trimmed);
+  if (numeric === -1) return true;
+  if (numeric !== undefined && numeric > 0) return policy.protectedPids.includes(numeric);
+  if (numeric !== undefined && numeric < -1) return policy.protectedPgids.includes(Math.abs(numeric));
+  return explicitProtectedSelector(trimmed, policy);
+}
+
+function groupExpressionSelectsHost(value, policy) {
+  const trimmed = String(value).trim();
+  const numeric = numericToken(trimmed);
+  if (numeric !== undefined) return policy.protectedPgids.includes(Math.abs(numeric));
+  return containsProtectedGroupLiteral(trimmed, policy) || containsParentDiscovery(trimmed);
+}
+
 function block(category, detail) {
   return Object.freeze({ blocked: true, category, detail });
 }
@@ -669,7 +693,9 @@ function analyzeKillTargets(parsed, policy, segment, command) {
     }
   }
   const dynamicTarget = parsed.targets.some((target) => /[$`]/.test(target));
-  if (dynamicTarget && explicitProtectedSelector(`${segment} ${command}`, policy)) {
+  const dynamicSelector = explicitProtectedSelector(segment, policy)
+    || activeCommandSubstitutions(command).some((substitution) => protectedSelector(substitution, policy));
+  if (dynamicTarget && dynamicSelector) {
     return block("dynamic-protected-selector", "a dynamic kill target selects the DSH host, its parent, or its listening port");
   }
   return ALLOW;
@@ -921,28 +947,55 @@ function analyzePortKiller(tokens, index, policy) {
 }
 
 function languageApiTermination(command, policy) {
-  const directPattern = /\b(?:process|os)\s*\.\s*kill\s*\(\s*([^,()]+?)\s*(?:,\s*([^()]+?)\s*)?\)/g;
-  const directStarts = [...command.matchAll(/\b(?:process|os)\s*\.\s*kill\s*\(/g)];
-  const directCalls = [...command.matchAll(directPattern)];
-  const otherApi = /\bProcess\s*\.\s*kill\s*\(|\bos\s*\.\s*killpg\s*\(|\bposix_kill\s*\(|\bTerminateProcess\s*\(|\b(?:process|Process)\s*\.\s*(?:getProcessById|getprocessbyid)\s*\([^)]*\)\s*\.\s*(?:kill|Kill|terminate|Terminate)\s*\(/;
-  if (directStarts.length === 0 && !otherApi.test(command)) return ALLOW;
-
-  if (otherApi.test(command) && explicitProtectedSelector(command, policy)) {
-    if (/\bProcess\s*\.\s*kill\s*\(\s*(?:0|["']0["'])\s*,\s*[^)]+\)/.test(command)
-      && !/\b(?:os\s*\.\s*killpg|posix_kill|TerminateProcess|process\s*\.\s*getprocessbyid)/i.test(command)) return ALLOW;
-    return block("language-process-api", "an embedded language process API targets the DSH host or a protected selector");
-  }
-
-  for (const call of directCalls) {
-    const target = call[1];
-    if (!explicitProtectedSelector(target, policy)) continue;
-    const signal = call[2]?.trim();
-    if (signal === undefined || !/^(?:0|["']0["'])$/.test(signal)) {
-      return block("language-process-api", "an embedded language process API targets the DSH host or a protected selector");
+  const denial = () => block("language-process-api", "an embedded language process API targets the DSH host or a protected selector");
+  const patterns = [
+    {
+      starts: /\b(?:process|os)\s*\.\s*kill\s*\(/g,
+      calls: /\b(?:process|os)\s*\.\s*kill\s*\(\s*([^,()]+?)\s*(?:,\s*([^()]+?)\s*)?\)/g,
+      targetIndex: 1,
+      signalIndex: 2,
+      selects: pidExpressionSelectsHost,
+    },
+    {
+      starts: /\bos\s*\.\s*killpg\s*\(/g,
+      calls: /\bos\s*\.\s*killpg\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/g,
+      targetIndex: 1,
+      signalIndex: 2,
+      selects: groupExpressionSelectsHost,
+    },
+    {
+      starts: /\bposix_kill\s*\(/g,
+      calls: /\bposix_kill\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/g,
+      targetIndex: 1,
+      signalIndex: 2,
+      selects: pidExpressionSelectsHost,
+    },
+    {
+      starts: /\bProcess\s*\.\s*kill\s*\(/g,
+      calls: /\bProcess\s*\.\s*kill\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/g,
+      targetIndex: 2,
+      signalIndex: 1,
+      selects: pidExpressionSelectsHost,
+    },
+  ];
+  for (const pattern of patterns) {
+    const starts = [...command.matchAll(pattern.starts)];
+    if (starts.length === 0) continue;
+    const calls = [...command.matchAll(pattern.calls)];
+    for (const call of calls) {
+      if (!pattern.selects(call[pattern.targetIndex], policy)) continue;
+      if (!zeroSignalExpression(call[pattern.signalIndex])) return denial();
+    }
+    const globalSelector = explicitProtectedSelector(command, policy)
+      || containsProtectedGroupLiteral(command, policy)
+      || /\(\s*-1(?:\s*[,\)])/m.test(command);
+    if (starts.length !== calls.length && globalSelector) {
+      return block("language-process-api", "an embedded language process API could not be proven to be a signal-zero probe");
     }
   }
-  if (directStarts.length !== directCalls.length && explicitProtectedSelector(command, policy)) {
-    return block("language-process-api", "an embedded language process API could not be proven to be a signal-zero probe");
+  const opaqueApi = /\bTerminateProcess\s*\(|\b(?:process|Process)\s*\.\s*(?:getProcessById|getprocessbyid)\s*\([^)]*\)\s*\.\s*(?:kill|Kill|terminate|Terminate)\s*\(/;
+  if (opaqueApi.test(command) && (explicitProtectedSelector(command, policy) || containsProtectedGroupLiteral(command, policy))) {
+    return denial();
   }
   return ALLOW;
 }
@@ -951,11 +1004,21 @@ function envSplitCommand(tokens) {
   const envIndex = tokens.findIndex((token) => commandBasename(token) === "env");
   if (envIndex >= 0) {
     const splitIndex = tokens.findIndex((token, cursor) => cursor > envIndex && (token === "-S" || token === "--split-string"));
-    if (splitIndex >= 0 && tokens[splitIndex + 1]) return tokens[splitIndex + 1];
-    const inline = tokens.slice(envIndex + 1).find((token) => token.startsWith("--split-string="));
-    if (inline) return inline.slice("--split-string=".length);
+    if (splitIndex >= 0 && tokens[splitIndex + 1]) return tokens.slice(splitIndex + 1).join(" ");
+    const inlineIndex = tokens.findIndex((token, cursor) => cursor > envIndex && token.startsWith("--split-string="));
+    if (inlineIndex >= 0) {
+      const split = tokens[inlineIndex].slice("--split-string=".length);
+      return [split, ...tokens.slice(inlineIndex + 1)].join(" ");
+    }
   }
   return undefined;
+}
+
+function expandShellPositionals(command, argv) {
+  const positional = (index) => argv[index];
+  return command
+    .replace(/\$\{(\d+)\}|\$(\d+)/g, (match, braced, plain) => positional(Number(braced ?? plain)) ?? match)
+    .replace(/\$(?:\{@\}|\{\*\}|@|\*)/g, () => argv.slice(1).join(" "));
 }
 
 function nestedCommand(tokens, index) {
@@ -963,7 +1026,9 @@ function nestedCommand(tokens, index) {
   if (SHELL_COMMANDS.has(command)) {
     const option = tokens.findIndex((token, cursor) => cursor > index
       && (token === "--command" || (/^-[^-]*c/.test(token) && token.length > 1)));
-    if (option >= 0 && tokens[option + 1]) return tokens[option + 1];
+    if (option >= 0 && tokens[option + 1]) {
+      return expandShellPositionals(tokens[option + 1], tokens.slice(option + 2));
+    }
   }
   if (POWERSHELL_COMMANDS.has(command)) {
     const option = tokens.findIndex((token, cursor) => cursor > index
@@ -978,9 +1043,43 @@ function nestedCommand(tokens, index) {
   return undefined;
 }
 
-function xargsKill(tokens, index) {
+function terminationSink(tokens) {
+  const index = commandIndex(tokens);
+  if (index >= tokens.length) return false;
+  const executable = commandBasename(tokens[index]);
+  if (["fuser", "kill", "kill-port", "kill-port-process", "killall", "pkill", "spps", "stop-process", "taskkill"].includes(executable)) {
+    return true;
+  }
+  const nested = nestedCommand(tokens, index);
+  return nested !== undefined && /\b(?:kill|killall|pkill|spps|stop-process|taskkill)\b/i.test(nested);
+}
+
+function xargsTermination(tokens, index) {
   if (commandBasename(tokens[index] ?? "") !== "xargs") return false;
-  return tokens.slice(index + 1).some((token) => commandBasename(token) === "kill");
+  let cursor = index + 1;
+  const optionsWithArguments = new Set(["-E", "-I", "-L", "-n", "-P", "-s", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--replace"]);
+  while (cursor < tokens.length && tokens[cursor].startsWith("-")) {
+    const option = tokens[cursor];
+    if (option === "--") {
+      cursor += 1;
+      break;
+    }
+    if (optionsWithArguments.has(option)) cursor += 2;
+    else cursor += 1;
+  }
+  return terminationSink(tokens.slice(cursor));
+}
+
+function findExecTermination(tokens, index) {
+  if (commandBasename(tokens[index] ?? "") !== "find") return false;
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+    if (tokens[cursor] !== "-exec" && tokens[cursor] !== "-execdir") continue;
+    let end = cursor + 1;
+    while (end < tokens.length && tokens[end] !== ";" && tokens[end] !== "+") end += 1;
+    if (terminationSink(tokens.slice(cursor + 1, end))) return true;
+    cursor = end;
+  }
+  return false;
 }
 
 /**
@@ -1072,8 +1171,11 @@ export function classifyCommand(command, policy, depth = 0) {
       if (pipelineVerdict.blocked) return pipelineVerdict;
       continue;
     }
-    if (xargsKill(tokens, index) && protectedSelector(activeCommand, policy)) {
-      return block("dynamic-protected-selector", "xargs would pass a protected DSH process selector to kill");
+    if (xargsTermination(tokens, index) && protectedSelector(activeCommand, policy)) {
+      return block("dynamic-protected-selector", "xargs would pass a protected DSH process selector to a termination command");
+    }
+    if (findExecTermination(tokens, index) && explicitProtectedSelector(activeCommand, policy)) {
+      return block("dynamic-protected-selector", "find -exec would run a termination command against a protected DSH selector");
     }
 
     const nested = nestedCommand(tokens, index);

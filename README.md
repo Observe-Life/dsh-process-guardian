@@ -47,7 +47,7 @@ Denied calls return an actionable model-visible error: inspect concurrent root t
 Install the tagged release into the `web` profile with DSH's plugin manager:
 
 ```bash
-dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.0
+dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.1
 ```
 
 The explicit `-w` acknowledges that a DSH profile is the root of its one-package pnpm workspace. This installs the package and appends its declared `dsh.bundle` to the profile. Confirm the composed layer without starting another server:

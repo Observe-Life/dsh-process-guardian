@@ -31,7 +31,7 @@ Bash 工具本身是该 DSH 进程的子进程，因此这条命令会终止宿�
 使用 DSH 插件管理器，把已标记的版本安装到 `web` profile：
 
 ```bash
-dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.0
+dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.1
 ```
 
 显式的 `-w` 表示确认 DSH profile 是其单包 pnpm workspace 的根目录。该命令会安装依赖，并把包声明的 `dsh.bundle` 加入 profile。无需启动另一个服务即可检查组合结果：
