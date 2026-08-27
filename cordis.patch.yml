@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-process-guardian
+      name: 'dsh-process-guardian'
+      config:
+        protectProcessGroup: true
+        protectTerminalSend: true
