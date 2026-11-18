@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Context } from "@deepseek-ai/cordis";
-import ToolRuntime, { defineContentToolFixture } from "@deepseek-ai/dsh-tools";
+import { Context, Service } from "@deepseek-ai/cordis";
+import ToolRuntime from "@deepseek-ai/dsh-tools";
+import * as NativeToolExecutor from "@deepseek-ai/dsh-tool-executor-native";
+import { defineContentToolFixture, executeModelToolFixture } from "@deepseek-ai/dsh-tool-testkit";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 
 import {
@@ -197,6 +199,60 @@ test("protects the default web port when --port is omitted", () => {
   assert.equal(blocked("lsof -ti :3080 | xargs kill", defaultPortPolicy), true);
 });
 
+test("protects the Desktop Host and its Electron parent without guessing a port", () => {
+  const desktopIdentity = createProcessIdentity({
+    ...identity,
+    argv: ["/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness", "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js"],
+    execPath: "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
+    title: "DeepSeek Harness",
+  });
+  const desktopPolicy = createProtectionPolicy({}, desktopIdentity);
+  assert.equal(desktopIdentity.desktopHost, true);
+  assert.deepEqual(desktopPolicy.protectedPids, [29_112, 28_751]);
+  assert.deepEqual(desktopPolicy.protectedPorts, []);
+  assert.equal(blocked("kill 28751", desktopPolicy), true);
+  assert.equal(blocked("kill -0 28751", desktopPolicy), false);
+  assert.equal(blocked("pkill -f 'DeepSeek Harness'", desktopPolicy), true);
+  assert.equal(blocked("kill 51858", desktopPolicy), false);
+  assert.equal(blocked("kill 28751", policy), false);
+});
+
+test("captures the active WebServer port for Desktop dynamic-port selectors", () => {
+  const guards = [];
+  apply({
+    tools: { guard(value) { guards.push(value); } },
+    systemPrompt: { section() {} },
+    inject(dependencies, callback) {
+      assert.deepEqual(dependencies, ["tools", "webServer"]);
+      callback({ webServer: { port: 49_321 }, tools: { guard(value) { guards.push(value); } } });
+    },
+  }, {}, { identity });
+  const execution = (command) => ({ name: "bash", arguments: { command } });
+  assert.equal(guards.length, 2);
+  assert.match(guards[1](execution("lsof -ti :49321 | xargs kill")), /Blocked by dsh-process-guardian/);
+  assert.equal(guards[1](execution("lsof -ti :49322 | xargs kill")), undefined);
+});
+
+test("the optional WebServer guard follows real Cordis service availability", async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(ToolRuntime);
+  apply(ctx, {}, { identity });
+  const execution = { name: "bash", arguments: { command: "lsof -ti :49321 | xargs kill" } };
+  assert.equal(ctx.tools.checkGuards(execution), undefined);
+  class WebServerFixture extends Service {
+    constructor(ctx) {
+      super(ctx, "webServer");
+      this.port = 49_321;
+    }
+  }
+  const server = await ctx.plugin(WebServerFixture);
+  assert.match(ctx.tools.checkGuards(execution).reason, /Blocked by dsh-process-guardian/);
+  await server.dispose();
+  assert.equal(ctx.tools.checkGuards(execution), undefined);
+  assert.match(ctx.tools.checkGuards({ name: "bash", arguments: { command: "kill 29112" } }).reason, /protected PID 29112/);
+});
+
 test("blocks recognizable protected-port termination utilities", () => {
   assert.equal(blocked("fuser -k 3080/tcp"), true);
   assert.equal(blocked("fuser 3080/tcp"), false);
@@ -254,7 +310,9 @@ test("the real DSH ToolRuntime denies before the Bash body", async () => {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolRuntime);
+  await ctx.plugin(NativeToolExecutor);
   apply(ctx, {}, { identity });
+  ctx.on("tools/pre-execute", () => ({ kind: "allow" }));
   let bodyCalls = 0;
   ctx.tools.register(defineContentToolFixture({
     name: "bash",
@@ -266,7 +324,7 @@ test("the real DSH ToolRuntime denies before the Bash body", async () => {
     },
   }));
 
-  const denied = await ctx.tools.execute({
+  const denied = await executeModelToolFixture(ctx, {
     callId: "guardian-denied",
     name: "bash",
     arguments: { command: "kill 29112" },
@@ -276,7 +334,7 @@ test("the real DSH ToolRuntime denies before the Bash body", async () => {
   assert.match(denied.content[0].text, /Blocked by dsh-process-guardian/);
   assert.equal(bodyCalls, 0);
 
-  const allowed = await ctx.tools.execute({
+  const allowed = await executeModelToolFixture(ctx, {
     callId: "guardian-allowed",
     name: "bash",
     arguments: { command: "kill 51858" },

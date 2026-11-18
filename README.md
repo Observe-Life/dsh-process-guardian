@@ -25,7 +25,7 @@ Relevant upstream contracts:
 
 ## What it blocks
 
-The plugin captures the host PID, parent PID, process group, command line, executable names, and `dsh web --port` value at startup. Before a `bash`, `pwsh`, or submitted `terminal_send` command runs, it denies recognizable attempts such as:
+The plugin captures the host PID, parent PID, process group, command line, and executable names at startup. On Desktop it also protects the Electron parent, whose exit shuts down the Host, and reads the actual OS-assigned port from the optional WebServer service. CLI Web profiles retain `--port` detection and the default `3080` fallback. Before a `bash`, `pwsh`, or submitted `terminal_send` command runs, it denies recognizable attempts such as:
 
 ```bash
 kill <dsh-host-pid>
@@ -44,25 +44,28 @@ Denied calls return an actionable model-visible error: inspect concurrent root t
 
 ## Install
 
-Install the tagged release into the `web` profile with DSH's plugin manager:
+Version 0.2.0 is tested against the official Desktop 0.2.2-rc.3 runtime, Cordis 4.1, and Schemastery 3.19. For DSH 0.1.x, retain plugin v0.1.1.
+
+### Desktop
+
+Launch [the official Desktop app](https://www.deepseek.com/harness/) once to initialize its managed profile, then fully quit it (closing the window only hides it). Use Desktop's bundled command to install the plugin; on macOS:
 
 ```bash
-dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.1
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add github:emeryxu1-blip/dsh-process-guardian#v0.2.0
 ```
 
-The explicit `-w` acknowledges that a DSH profile is the root of its one-package pnpm workspace. This installs the package and appends its declared `dsh.bundle` to the profile. Confirm the composed layer without starting another server:
+Reopen **DeepSeek Harness** from Applications. The plugin now starts with the app; no terminal launch is needed. The app's Plugins page manages the installed plugin. If you register Desktop's command through **Manage dsh Command…**, the equivalent command is `dsh plugin --profile desktop add github:emeryxu1-blip/dsh-process-guardian#v0.2.0` while Desktop is quit. An npm-installed DSH command cannot manage Desktop's profile.
+
+To inspect or remove the Desktop installation, use the same bundled command with `plugin --profile desktop list` or `plugin --profile desktop remove dsh-process-guardian`, then reopen Desktop.
+
+### CLI Web
 
 ```bash
+dsh plugin --profile web add github:emeryxu1-blip/dsh-process-guardian#v0.2.0
 dsh --profile web --dump-config
 ```
 
-Restart DSH once after installation so the guard is active before starting new tasks.
-
-To remove it later:
-
-```bash
-dsh plugin --profile web remove dsh-process-guardian
-```
+Restart Web once after installation so the guard is active before new tasks. Remove it with `dsh plugin --profile web remove dsh-process-guardian`. Desktop and Web plugin activation are separate.
 
 ## Configuration
 
@@ -74,7 +77,7 @@ dsh plugin --profile web remove dsh-process-guardian
 | `additionalProtectedPorts` | `[]` | Extra ports to protect in dynamic `lsof`/`xargs kill` selectors. |
 | `additionalProcessNames` | `[]` | Extra executable or selector names treated as protected. |
 
-The DSH host PID and `--port` are discovered automatically. Do not hard-code them in normal configuration.
+The Host PID, Desktop parent PID, and active WebServer port are discovered automatically. Do not hard-code them in normal configuration.
 
 ## Scope and limits
 
@@ -89,7 +92,7 @@ pnpm install
 pnpm test
 ```
 
-The test suite includes the original direct-PID failure shape, process-group variants, name selectors, dynamic pipelines, embedded language APIs, signal-zero probes, unrelated development-server kills, terminal submissions, configuration validation, and Cordis registration behavior.
+The test suite includes the original direct-PID failure shape, process-group variants, name selectors, dynamic pipelines, embedded language APIs, signal-zero probes, unrelated development-server kills, terminal submissions, configuration validation, Cordis service availability and disposal, Desktop parent and dynamic-port protection, and the real 0.2.2-rc.3 native execution pipeline. An explicit pre-execute allow policy cannot override the guard; the denied Bash fixture body never runs.
 
 ## License
 

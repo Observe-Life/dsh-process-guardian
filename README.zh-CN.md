@@ -16,7 +16,7 @@ Bash 工具本身是该 DSH 进程的子进程，因此这条命令会终止宿�
 
 ## 保护方式
 
-插件启动时记录 DSH 宿主 PID、父 PID、进程组、命令行、进程名和 `dsh web --port`。在 `bash`、`pwsh` 或 `terminal_send` 命令执行前，通过不可被后续监听器覆盖的 `tools.guard()` 拦截以下风险：
+插件启动时记录 DSH 宿主 PID、父 PID、进程组、命令行和进程名。桌面版会额外保护拥有 Host 生命周期的 Electron 父进程，并通过可选的 WebServer 服务读取系统实际分配的端口；CLI Web 仍识别 `--port`，缺省时使用 `3080`。在 `bash`、`pwsh` 或 `terminal_send` 命令执行前，通过不可被后续监听器覆盖的 `tools.guard()` 拦截以下风险：
 
 - 直接 `kill` DSH PID；
 - `kill $PPID` 或以负 PGID 终止 DSH 进程组；
@@ -28,25 +28,28 @@ Bash 工具本身是该 DSH 进程的子进程，因此这条命令会终止宿�
 
 ## 安装
 
-使用 DSH 插件管理器，把已标记的版本安装到 `web` profile：
+0.2.0 已使用官方 Desktop 0.2.2-rc.3、Cordis 4.1 和 Schemastery 3.19 验证。DSH 0.1.x 请继续使用插件 v0.1.1。
+
+### 桌面版
+
+先启动一次[官方桌面版](https://www.deepseek.com/harness/)，让应用初始化其专用 profile，再完全退出（关闭窗口仅会隐藏应用）。然后通过桌面版自带命令安装；macOS 示例：
 
 ```bash
-dsh plugin --profile web add -w github:emeryxu1-blip/dsh-process-guardian#v0.1.1
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add github:emeryxu1-blip/dsh-process-guardian#v0.2.0
 ```
 
-显式的 `-w` 表示确认 DSH profile 是其单包 pnpm workspace 的根目录。该命令会安装依赖，并把包声明的 `dsh.bundle` 加入 profile。无需启动另一个服务即可检查组合结果：
+从“应用程序”重新打开 **DeepSeek Harness**，插件会随应用启动，无需终端启动 DSH。之后可在应用的插件页面管理。若已通过 **Manage dsh Command…** 注册桌面版命令，也可在应用完全退出时执行 `dsh plugin --profile desktop add github:emeryxu1-blip/dsh-process-guardian#v0.2.0`。npm 安装的 DSH 命令不能管理桌面版 profile。
+
+检查或卸载时，使用同一自带命令执行 `plugin --profile desktop list` 或 `plugin --profile desktop remove dsh-process-guardian`，然后重新打开应用。
+
+### CLI Web
 
 ```bash
+dsh plugin --profile web add github:emeryxu1-blip/dsh-process-guardian#v0.2.0
 dsh --profile web --dump-config
 ```
 
-安装后正常重启一次 DSH，使保护在新任务开始前生效。
-
-如需卸载：
-
-```bash
-dsh plugin --profile web remove dsh-process-guardian
-```
+安装后重启 Web，使保护在新任务开始前生效。卸载命令为 `dsh plugin --profile web remove dsh-process-guardian`。桌面版与 Web 的插件激活配置互相独立。
 
 ## 配置
 
@@ -58,7 +61,7 @@ dsh plugin --profile web remove dsh-process-guardian
 | `additionalProtectedPorts` | `[]` | 在动态 `lsof`/`xargs kill` 中额外保护的端口。 |
 | `additionalProcessNames` | `[]` | 额外保护的进程名或选择器。 |
 
-一般无需手动填写 DSH PID 或端口；插件会自动发现。
+一般无需手动填写 Host PID、桌面父进程 PID 或端口；插件会自动发现。
 
 ## 边界
 
@@ -72,6 +75,8 @@ dsh plugin --profile web remove dsh-process-guardian
 pnpm install
 pnpm test
 ```
+
+测试包括真实 Cordis 服务可用性和卸载、桌面父进程与动态端口，以及 0.2.2-rc.3 原生工具执行管线：显式允许执行的前置策略无法绕过保护，被拒绝的 Bash 测试工具不会执行。
 
 ## License
 

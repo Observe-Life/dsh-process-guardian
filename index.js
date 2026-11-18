@@ -151,6 +151,9 @@ export function createProcessIdentity(overrides = {}) {
   const pgid = overrides.pgid ?? discoverProcessGroup(pid, overrides.spawnSync ?? spawnSync);
   const argvEntry = argv[1] ? basename(argv[1]) : undefined;
   const executable = execPath ? basename(execPath) : undefined;
+  // Desktop's Electron parent owns the Host lifetime: a lost IPC connection
+  // shuts the Host down, so killing that parent also interrupts every task.
+  const desktopHost = argv.some((entry) => /(?:^|[\\/])dsh-desktop-host[\\/]/.test(entry));
   const processNames = unique([
     executable,
     argvEntry,
@@ -160,6 +163,7 @@ export function createProcessIdentity(overrides = {}) {
   return Object.freeze({
     pid,
     ppid,
+    desktopHost,
     pgid,
     platform: overrides.platform ?? process.platform,
     uid: overrides.uid ?? process.getuid?.(),
@@ -176,7 +180,11 @@ export function createProcessIdentity(overrides = {}) {
 export function createProtectionPolicy(configInput = {}, identityInput) {
   const config = validateConfig(configInput);
   const identity = identityInput ?? createProcessIdentity();
-  const protectedPids = unique([identity.pid, ...config.additionalProtectedPids]);
+  const protectedPids = unique([
+    identity.pid,
+    ...(identity.desktopHost && identity.ppid > 0 ? [identity.ppid] : []),
+    ...config.additionalProtectedPids,
+  ]);
   const protectedPgids = config.protectProcessGroup && identity.pgid !== undefined
     ? [identity.pgid]
     : [];
@@ -1219,6 +1227,16 @@ export function apply(ctx, rawConfig = {}, internals = {}) {
   const identity = internals.identity ?? createProcessIdentity();
   const policy = createProtectionPolicy(rawConfig, identity);
   ctx.tools.guard(createGuard(policy));
+  // Desktop uses an OS-assigned listener port, which is absent from argv.
+  // Keep this optional so the base guard also works in non-Web profiles.
+  if (typeof ctx.inject === "function") ctx.inject(["tools", "webServer"], (webCtx) => {
+    const port = webCtx.webServer.port;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65_535 || policy.protectedPorts.includes(port)) return;
+    webCtx.tools.guard(createGuard(createProtectionPolicy({
+      ...rawConfig,
+      additionalProtectedPorts: [...policy.config.additionalProtectedPorts, port],
+    }, identity)));
+  });
   ctx.systemPrompt.section({
     name: "policy:dsh-process-guardian",
     order: 92,
