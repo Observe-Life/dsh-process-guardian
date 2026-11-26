@@ -1,15 +1,42 @@
 # DSH Process Guardian
 
-> **Fork 说明（Observe-Life，2026-11）**：本 fork 在上游静态守卫之外新增**运行时拦截层**——
-> 执行器 `ProcessGuardExecutor` 给每条 bash 命令注入 `BASH_ENV` 指向自动生成的
-> `kill-guard.sh`，脚本内定义的 kill/pkill/killall 函数在变量展开之后查 `/proc`
-> 祖先链与宿主进程名，拦住宿主击杀（覆盖上游文本检查在「变量构造的杀进程」上的
-> 时序盲区）。其余行为与上游一致：`ctx.tools.guard()` 静态层、系统提示词不变量、
-> 配置项均未改动。安装：`dsh plugin --profile web add github:Observe-Life/dsh-process-guardian`。
+> **Fork 说明（Observe-Life，2026-11，v0.3）**：本 fork 在上游静态守卫之外新增**运行时拦截层**，
+> 且**不改任何官方行、不替换命令执行器**——插件是纯加法：
 >
-> 边界（函数垫片的绕过族，明文声明）：`/usr/bin/kill` 绝对路径、`command kill`、
-> `pgrep | xargs kill` 管道、`env -i`、解释器内直接调用——这些不经过 shell 函数
-> 垫片，静态层与运行时层都拦不住，需要 OS 级隔离（PID 命名空间容器）。
+> 1. 静态层照旧：`ctx.tools.guard()` 在命令文本执行前拦住能直接看出的形态；
+> 2. 运行时层：插件把 `BASH_ENV` 指向自动生成的 `kill-guard.<宿主PID>.sh`。DSH 的子进程服务
+>    会把宿主环境继承给每条命令（只剔除形似凭据的变量名和 `DSH_*` 前缀），因此每条非交互
+>    bash 启动都会 source 这个脚本；脚本里的 kill/pkill/killall 函数在变量展开**之后**拿到
+>    真实 PID，查 `/proc` 祖先链与进程组，拦住宿主与祖先的击杀——正是文本层的时序盲区。
+>
+> 这样设计的原因：先前的 v0.2 版本靠继承 `SandboxBashExecutor` 替换官方执行器，并在补丁里
+> 禁用官方 `bash-sandbox` 行。那种做法一旦插件启动失败，`ctx.shell` 就没人提供，`bash` 工具
+> 会整体消失。v0.3 把这份风险拿掉：插件失效最多是「没有运行时拦截面」，命令执行永远不受影响。
+>
+> 安装：`dsh plugin --profile web add github:Observe-Life/dsh-process-guardian`。
+>
+> 边界（明文声明，这不是安全边界）：只覆盖 **bash** 且仅 Linux（依赖 `/proc`）。`/bin/sh`
+> （dash）不读 `BASH_ENV`，`sh -c 'kill …'` 直接绕过；`command kill`、`builtin kill`、
+> `unset -f kill`、`/bin/kill`、`env -i`、`pgrep | xargs kill`、python/perl/node 里的
+> `os.kill` 同样绕过；`pkill`/`killall` 的模式是正则，只有「该模式确实能匹配到宿主」或写法
+> 非法时才拒绝，正常清理模式照常放行（若被拒，改用 `pgrep -f …` 取 PID 再 `kill <pid>`）；
+> 交互式 shell（终端工具）不读 `BASH_ENV`；守卫脚本是宿主 HOME 下的普通文件，能写文件就能改。
+> 它要防的是「模型误杀宿主」这类事故，不是对抗刻意绕过的攻击者——后者需要 OS 级隔离
+> （PID 命名空间容器）。
+
+### Post-install smoke test (after restarting dsh web)
+
+1. `type kill` should report `kill is a function`.
+2. `echo $BASH_ENV` should point at `~/.dsh/process-guardian/kill-guard.<host-pid>.sh`.
+3. `bash -c 'p=$PPID; kill -9 $p'` should print `process-guardian: 拒绝对 …`. The variable form
+   matters: a literal `$PPID` is caught by the static layer first, which only proves the text check.
+   This probe can at worst kill that command's own parent shell, never the host.
+
+### Upgrading from v0.2
+
+v0.2 replaced DSH's shell executor; that is gone in v0.3. The patch entry id changed from
+`bash-process-guardian` to `dsh-process-guardian`, and no official line is disabled anymore. If you
+overrode config under the old id in your profile's `cordis.patch.yml`, rename that entry.
 
 ---
 

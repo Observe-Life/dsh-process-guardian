@@ -2,6 +2,44 @@
 
 [English](README.md)
 
+
+## 本 fork 的改动（v0.3，Observe-Life）
+
+在上游静态守卫之外新增**运行时拦截层**，并且**不改任何官方行、不替换命令执行器**：
+
+1. 静态层：`ctx.tools.guard()`，在命令文本执行前拦住能直接看出的形态（字面 PID、`$PPID`、
+   `kill -1`、进程组、`pgrep | xargs kill` 等）。
+2. 运行时层：插件把 `BASH_ENV` 指向自动生成的 `~/.dsh/process-guardian/kill-guard.<宿主PID>.sh`。
+   DSH 的子进程服务会把宿主环境继承给每条命令，所以每条非交互 bash 启动都会 source 它；
+   脚本里的 kill/pkill/killall 函数在变量展开**之后**拿到真实 PID，查 `/proc` 祖先链与进程组，
+   拦住宿主与祖先的击杀——这是文本层原理上做不到的部分。
+
+为什么不再替换执行器：v0.2 曾继承 `SandboxBashExecutor` 并在补丁里禁用官方 `bash-sandbox` 行，
+一旦插件启动失败，`ctx.shell` 无人提供，`bash` 工具会整体消失。v0.3 是纯加法，插件失效最多是
+「没有运行时拦截面」，命令执行永远不受影响。
+
+**边界（明文声明，这不是安全边界）**：只覆盖 bash、且仅 Linux（依赖 `/proc`）。`sh`（dash）
+不读 `BASH_ENV`，`sh -c 'kill …'` 直接绕过；`command kill`、`/bin/kill`、`env -i`、
+`pgrep | xargs kill`、`builtin kill`、`unset -f kill`、解释器里的 `os.kill` 同样绕过；
+`pkill`/`killall` 的模式是正则，带元字符的模式一律拒绝（请改成 `pgrep -f …` 取 PID 再 `kill`）；
+终端工具（交互式 shell）不读 `BASH_ENV`；
+守卫脚本是普通文件，能写文件就能改。它防的是事故，不是刻意绕过的攻击者——后者要靠 PID 命名空间容器。
+
+### 装好后自检（重启 dsh web 之后）
+
+1. `type kill` 应显示 `kill is a function`（说明守卫被 source 了）。
+2. `echo $BASH_ENV` 应指向 `~/.dsh/process-guardian/kill-guard.<宿主PID>.sh`。
+3. `bash -c 'p=$PPID; kill -9 $p'` 应打印 `process-guardian: 拒绝对 DSH 宿主/祖先进程发送信号`。
+   注意必须写成变量形态：字面 `$PPID` 会被静态层先拦，看到的是 `Blocked by dsh-process-guardian`，
+   验证不到运行时层。这条即使守卫失效也只杀掉那条命令自己的父 shell，不会波及宿主。
+
+### 从 v0.2 升级
+
+v0.2 靠替换官方命令执行器实现，已在 v0.3 整体删除。补丁里的行 id 由 `bash-process-guardian`
+改为 `dsh-process-guardian`，也不再禁用官方 `bash-sandbox` 行；若你按旧 id 在 profile 的
+`cordis.patch.yml` 里覆盖过配置，请把那段改名，否则会成为孤儿节点。
+
+
 这是一个用于 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的 Cordis 插件，用于拦截常见的、由模型误判产生的 DSH 主进程终止操作。
 
 ## 根因

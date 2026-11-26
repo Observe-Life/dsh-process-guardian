@@ -1,20 +1,20 @@
-# dsh-process-guardian（fork 加运行时拦截层）bundle layer。
+# dsh-process-guardian（fork：静态文本层 + BASH_ENV 运行时层）bundle layer。
 #
-# 静态层：执行器构造时注册 ctx.tools.guard（字面 PID/$PPID/-1/进程组/pgrep|killall
-# 文本形态，来源：上游 classifyCommand，未改动）。
-# 运行时层：执行器 spawnSpec 给每条命令注入 BASH_ENV 指向自动生成的 kill-guard.sh
-# （kill/pkill/killall 函数在变量展开之后查祖先链与进程名，拦截变量构造的宿主击杀）。
+# 本 fork 是「加法」插件：不改任何官方行，也不替换命令执行器。
+#   静态层：apply() 里注册 ctx.tools.guard（字面 PID/$PPID/-1/进程组/pgrep|killall
+#           文本形态，来源上游 classifyCommand，未改动）。
+#   运行时层：把 BASH_ENV 指向自动生成的 kill-guard.<宿主PID>.sh。官方子进程服务
+#           会把宿主环境继承给每条命令，所以每条非交互 bash 启动都会 source 它，
+#           kill/pkill/killall 函数在变量展开之后查 /proc 祖先链与进程组，
+#           拦住宿主击杀（覆盖文本层在「变量构造」上的时序盲区）。
 #
-# ctx.shell 只允许一个实现：官方 bash-sandbox 行先禁用，再插入本执行器行。
-# 删除本文件即恢复官方执行器。上游：emeryxu1-blip/dsh-process-guardian（MIT）。
-
-- id: bash-sandbox
-  disabled: true
+# 卸载本插件＝删掉这条 insert 行，官方执行器与所有命令行为不受影响。
+# 上游：emeryxu1-blip/dsh-process-guardian（MIT）。
 
 - insert:
-    - id: bash-process-guardian
+    - id: dsh-process-guardian
       name: 'dsh-process-guardian'
       config:
         protectProcessGroup: true
         protectTerminalSend: true
-
+        runtimeGuard: true

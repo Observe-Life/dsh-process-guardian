@@ -1,7 +1,7 @@
 {
   "name": "dsh-process-guardian",
-  "version": "0.2.1",
-  "description": "Process guard for DeepSeek Harness: static + runtime kill interception (fork of emeryxu1-blip/dsh-process-guardian with BASH_ENV runtime layer for variable-constructed kill interception)",
+  "version": "0.3.0",
+  "description": "Process guard for DeepSeek Harness: static text guard plus a BASH_ENV runtime layer that intercepts variable-constructed host termination without replacing the official shell executor (fork of emeryxu1-blip/dsh-process-guardian)",
   "private": false,
   "type": "module",
   "main": "index.js",
@@ -17,7 +17,7 @@
     "SECURITY.md"
   ],
   "scripts": {
-    "test": "node --test test/index.test.mjs"
+    "test": "node --test test/guard-source.test.mjs test/plugin-boot.test.mjs test/index.test.mjs"
   },
   "repository": {
     "type": "git",
