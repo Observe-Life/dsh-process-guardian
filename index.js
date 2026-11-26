@@ -1,7 +1,10 @@
 import { basename } from "node:path";
 import { spawnSync } from "node:child_process";
-import { userInfo } from "node:os";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { join } from "node:path";
 import z from "@deepseek-ai/schemastery";
+import { SandboxBashExecutor } from "@deepseek-ai/dsh-bash-sandbox";
 
 export const name = "dsh-process-guardian";
 export const inject = ["tools", "systemPrompt"];
@@ -125,6 +128,14 @@ function discoverProcessGroup(pid, run = spawnSync) {
     const pgid = Number(String(result.stdout).trim());
     if (Number.isSafeInteger(pgid) && pgid > 0) return pgid;
   }
+  // 容器内常无 ps：直接读 /proc/<pid>/stat（第 5 字段 = pgrp，comm 含空格时从
+  // 最后一个右括号后起算）
+  try {
+    const stat = readFileSync(join("/proc", String(pid), "stat"), "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const pgrp = Number(fields[2]); // state 之后第 2 列 = pgrp
+    if (Number.isSafeInteger(pgrp) && pgrp > 0) return pgrp;
+  } catch {}
   return undefined;
 }
 
@@ -1223,6 +1234,8 @@ export function createGuard(policy) {
   };
 }
 
+// apply() 保留：上游的守卫挂载入口（mount 场景用）。本 fork 默认补丁行由执行器
+// 行（bash-process-guardian）承载守卫，不经此入口——仅上游兼容保留。
 export function apply(ctx, rawConfig = {}, internals = {}) {
   const identity = internals.identity ?? createProcessIdentity();
   const policy = createProtectionPolicy(rawConfig, identity);
@@ -1251,3 +1264,137 @@ export const Config = z.object({
   additionalProtectedPorts: z.array(z.number().step(1).min(1).max(65_535)).default([]),
   additionalProcessNames: z.array(z.string().min(1)).default([]),
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// fork 新增：运行时拦截层。
+//
+// 静态文本守卫（ctx.tools.guard → classifyCommand）在命令展开【前】检查文本，
+// 变量构造的杀进程（如 `for p in …; do kill -9 $p; done`）在展开后才携带真实
+// 目标 PID，文本层原理上看不见。本执行器在两条路径上补齐：
+//
+// 1) 静态层：spawnSpec 前对已解析的完整命令再跑一次 classifyCommand（执行器
+//    是所有命令的必经之路，拒绝 = 命令失败，模型可见原因）；
+// 2) 运行时层：spawnSpec 给每条命令注入 BASH_ENV 指向 kill-guard.sh。bash 对
+//    非交互 shell 会先 source 它，其中定义的 kill/pkill/killall 函数在变量
+//    展开之后拿到真实参数，查祖先链与进程名，拦住宿主与祖先的击杀（不覆盖
+//    解释器内直接调用与 env -i 等逃逸形态——那需要 OS 级隔离）。
+//
+// 干扰面：继承官方 SandboxBashExecutor（文件沙箱语义原样保留），仅覆写
+// spawnSpec 一个点；守卫脚本由本执行器按当前主进程 PID 每次启动时重写。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const GUARD_SCRIPT_DIR = join(homedir(), ".dsh", "process-guardian");
+const GUARD_SCRIPT_PATH = join(GUARD_SCRIPT_DIR, "kill-guard.sh");
+
+/** 单引号安全转义，用于把宿主事实嵌进守卫脚本。 */
+function shq(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+export function guardScriptSource(identity) {
+  const names = ` ${identity.processNames.join(" ")} `;
+  const cmdline = identity.commandLine.slice(0, 400);
+  const pgid = identity.pgid === undefined ? "" : String(identity.pgid);
+  return `# dsh-process-guardian 运行时垫片（每次 dsh web 启动自动重写，勿手改）
+__pg_host_pid=${shq(String(identity.pid))}
+__pg_host_pgid=${shq(pgid)}
+__pg_host_names=${shq(names)}
+__pg_host_cmd=${shq(cmdline)}
+__pg_refused() { printf 'process-guardian: 拒绝对 DSH 宿主/祖先进程发送信号 (%s)\\n' "\$*" >&2; return 1; }
+__pg_is_ancestor() {
+  local cur="\$\$"
+  while [ -n "\$cur" ]; do
+    [ "\$cur" = "\$1" ] && return 0
+    cur=\$(awk '/^PPid:/{print \$2}' "/proc/\$cur/status" 2>/dev/null)
+  done
+  return 1
+}
+__pg_protected_pid() {
+  [ "\$1" = "1" ] && return 0
+  [ "\$1" = "\$__pg_host_pid" ] && return 0
+  __pg_is_ancestor "\$1" && return 0
+  return 1
+}
+__pg_name_hit() { case "\$__pg_host_names" in *" \$1 "*) return 0 ;; *) return 1 ;; esac; }
+__pg_pattern_hit() { case "\$__pg_host_cmd" in *"\$1"*) return 0 ;; *) return 1 ;; esac; }
+kill() {
+  local t hit=0
+  for t in "$@"; do
+    case "$t" in
+      "$__pg_host_pid"|-"$__pg_host_pgid"|"-1"|"0"|"-0") __pg_refused "kill $t (protected target)"; return 1 ;;
+    esac
+    if __pg_protected_pid "$t"; then __pg_refused "kill $t (ancestor)"; return 1; fi
+  done
+  builtin kill "$@"
+}
+pkill() {
+  local a
+  for a in "\$@"; do
+    case "\$a" in -*) continue ;; esac
+    if __pg_name_hit "\$(printf %s "\$a" | tr '[:upper:]' '[:lower:]')" || __pg_pattern_hit "\$a"; then
+      __pg_refused "pkill \$a"; return 1
+    fi
+  done
+  command pkill "\$@"
+}
+killall() {
+  local a
+  for a in "\$@"; do
+    case "\$a" in -*) continue ;; esac
+    if __pg_name_hit "\$(printf %s "\$a" | tr '[:upper:]' '[:lower:]')"; then
+      __pg_refused "killall \$a"; return 1
+    fi
+  done
+  command killall "\$@"
+}
+`;
+}
+
+/**
+ * 替代官方 bash-sandbox 执行器：全部行为继承（文件沙箱、超时、输出上限、
+ * 后台作业），只在两处加守卫——spawn 前静态复查命令文本；spawn 环境注入
+ * BASH_ENV 运行时垫片。
+ */
+export default class ProcessGuardExecutor extends SandboxBashExecutor {
+  constructor(ctx, config) {
+    super(ctx, config);
+    // cordis 校验后的 config 含父类执行器键（cwd/timeoutMs/…，部分是 Schema 引用
+    // 对象）与守卫键的混合体；createProtectionPolicy 只认守卫键，整包传入会抛
+    // unknown key——显式摘取守卫键，缺省由 DEFAULTS 兜底。
+    const guardConfig = {};
+    if (config.protectProcessGroup !== undefined) guardConfig.protectProcessGroup = config.protectProcessGroup;
+    if (config.protectTerminalSend !== undefined) guardConfig.protectTerminalSend = config.protectTerminalSend;
+    this.guardPolicy = createProtectionPolicy(guardConfig, createProcessIdentity());
+    ctx.tools.guard(createGuard(this.guardPolicy));
+    ctx.systemPrompt.section({
+      name: "policy:dsh-process-guardian",
+      order: 92,
+      text: "Treat the DSH host process and its process group as control-plane state: never stop, suspend, signal, or kill them from a tool. If files change unexpectedly, first consider another active root task in the same workspace; inspect concurrent work or ask the user instead of attributing changes to stale-state restoration. The process guardian denies host-termination commands; never work around that denial through another tool or language.",
+    });
+  }
+
+  spawnSpec(spec, argv, stdoutMaxBytes, signal) {
+    const verdict = classifyCommand(spec.command, this.guardPolicy);
+    if (verdict.blocked) throw new Error(`Blocked by ${name}: ${verdict.detail}. Do not retry another termination primitive.`);
+    this.writeGuardScript();
+    const base = super.spawnSpec(spec, argv, stdoutMaxBytes, signal);
+    return {
+      ...base,
+      env: { ...base.env, ...spec.dshEnv, BASH_ENV: GUARD_SCRIPT_PATH },
+    };
+  }
+
+  /** 守卫脚本缺失或宿主 PID 已变（重启）时重写；原子写（tmp+rename）防并发撕裂。 */
+  writeGuardScript() {
+    const stamp = `__pg_host_pid=${shq(String(process.pid))}`;
+    try {
+      const existing = readFileSync(GUARD_SCRIPT_PATH, "utf8");
+      if (existing.includes(stamp)) return;
+    } catch {}
+    mkdirSync(GUARD_SCRIPT_DIR, { recursive: true });
+    const tmp = `${GUARD_SCRIPT_PATH}.tmp.${process.pid}`; // 进程级 tmp 名，防多实例互撕
+    writeFileSync(tmp, guardScriptSource(this.guardPolicy.identity), { mode: 0o644 });
+    renameSync(tmp, GUARD_SCRIPT_PATH); // 同文件系统 rename 是原子操作，杜绝并发读到半份脚本
+    this.ctx.logger?.info?.(`${name}: 运行时垫片已更新 ${GUARD_SCRIPT_PATH}`);
+  }
+}

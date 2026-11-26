@@ -1,5 +1,19 @@
 # DSH Process Guardian
 
+> **Fork 说明（Observe-Life，2026-11）**：本 fork 在上游静态守卫之外新增**运行时拦截层**——
+> 执行器 `ProcessGuardExecutor` 给每条 bash 命令注入 `BASH_ENV` 指向自动生成的
+> `kill-guard.sh`，脚本内定义的 kill/pkill/killall 函数在变量展开之后查 `/proc`
+> 祖先链与宿主进程名，拦住宿主击杀（覆盖上游文本检查在「变量构造的杀进程」上的
+> 时序盲区）。其余行为与上游一致：`ctx.tools.guard()` 静态层、系统提示词不变量、
+> 配置项均未改动。安装：`dsh plugin --profile web add github:Observe-Life/dsh-process-guardian`。
+>
+> 边界（函数垫片的绕过族，明文声明）：`/usr/bin/kill` 绝对路径、`command kill`、
+> `pgrep | xargs kill` 管道、`env -i`、解释器内直接调用——这些不经过 shell 函数
+> 垫片，静态层与运行时层都拦不住，需要 OS 级隔离（PID 命名空间容器）。
+
+---
+
+
 [中文说明](README.zh-CN.md)
 
 A Cordis plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) that guards against accidental, model-authored termination of the DSH host process running the task.

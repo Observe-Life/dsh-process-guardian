@@ -1,6 +1,20 @@
+# dsh-process-guardian（fork 加运行时拦截层）bundle layer。
+#
+# 静态层：执行器构造时注册 ctx.tools.guard（字面 PID/$PPID/-1/进程组/pgrep|killall
+# 文本形态，来源：上游 classifyCommand，未改动）。
+# 运行时层：执行器 spawnSpec 给每条命令注入 BASH_ENV 指向自动生成的 kill-guard.sh
+# （kill/pkill/killall 函数在变量展开之后查祖先链与进程名，拦截变量构造的宿主击杀）。
+#
+# ctx.shell 只允许一个实现：官方 bash-sandbox 行先禁用，再插入本执行器行。
+# 删除本文件即恢复官方执行器。上游：emeryxu1-blip/dsh-process-guardian（MIT）。
+
+- id: bash-sandbox
+  disabled: true
+
 - insert:
-    - id: dsh-process-guardian
+    - id: bash-process-guardian
       name: 'dsh-process-guardian'
       config:
         protectProcessGroup: true
         protectTerminalSend: true
+
