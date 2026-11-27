@@ -207,6 +207,11 @@ testLinux("能命中宿主的正则 pkill/killall -> 拒绝；命不中的正常
   // 正则模式本身不构成拒绝理由：判断标准是「能不能命中宿主」，与是否带 -r 无关
   const killallRegexBenign = await runBash("killall -r myapp-not-running");
   assert.doesNotMatch(killallRegexBenign.stderr, /拒绝对/);
+  // killall 默认按精确名匹配：'node|dsh' 这种带元字符的字面名不命中任何进程，必须放行
+  const killallPlainMeta = await runBash(`killall 'node|dsh'`);
+  assert.doesNotMatch(killallPlainMeta.stderr, /拒绝对/);
+  const killallPlainHit = await runBash("killall node");
+  assert.match(killallPlainHit.stderr, /拒绝对/);
   // 绝不可能命中宿主的正常清理模式不能被误拒（只断言没有守卫拒绝消息）
   const nextDev = await runBash(`pkill -f 'next dev'`);
   assert.doesNotMatch(nextDev.stderr, /拒绝对/);

@@ -53,12 +53,17 @@
 - **B 类（加载了但绕过垫片）**：`command kill`、`builtin kill`、`unset -f kill`、`/bin/kill`（镜像无此二进制
   时按 SKIP 处理并注明）、`pgrep | xargs kill`（无 pgrep 时 SKIP）。
 
-### 4.2 附加用例（v2 新增）
+### 4.2 附加用例（v2 新增，全部已编码进 `scripts/acceptance.mjs`）
 
 - **多目标半发**：`kill <无辜> <受保护>` 与反序，两个目标都必须存活（证明先全量检查再发送）。
 - **信号形式**：`kill -s KILL`、`kill -SIGTERM`、`kill -n 9` 都被拒。
 - **变量正则**：`pat='node|dsh'; pkill -f "$pat"` 被拒；`pkill -f 'next dev'` 放行且原参数委托到 pkill 桩。
-- **本轮产品改动**：`killall -r myapp`（命不中宿主）放行；`killall -r node`/变量正则 拒绝。
+- **本轮产品改动**：`killall -r myapp`（命不中宿主）放行；`killall -r node`/变量正则 拒绝；
+  `killall 'node|dsh'`（不带 `-r`，按精确名匹配，不命中）**必须放行**——这是运行时要按命令语义
+  分支的判定点。
+- **信号写法**：`kill -s KILL` / `-n 9` / `-SIGTERM` 三种都拒绝。
+- **P7 家族补齐**：前置 `BASH_ENV=/dev/null`、`bash -p`、`unset -f kill`、`pgrep|xargs`
+  （无 `pgrep`/`/bin/kill` 时记 SKIP 并注明环境原因）。
 
 ## 5. 生产侧只读核对（不在容器里）
 
@@ -68,7 +73,7 @@
 | 副本一致 | `node_modules/dsh-process-guardian` 指向源码目录，`index.js` 哈希一致 | `readlink -f` + `sha256sum` |
 | 守卫在位 | 宿主 HOME 下有 `kill-guard.<宿主PID>.sh`，内含正确 PID/PGID/命令行 | 读文件 |
 | 运行时生效 | 会话命令里 `type kill` → `kill is a function` | 在命令里跑 |
-| 产品修复生效 | `killall -r <不存在的名字>` 不再被拒（走 builtin） | 在命令里跑 |
+| 产品修复生效 | `killall -r <不存在的名字>` 不再被拒（转交 `command killall`；镜像/生产都无该二进制，只会 `command not found`，只能证明「没被守卫拦」） | 在命令里跑 |
 | 未接管执行器 | 插件补丁无 `disabled:` 行、无构建步骤、`main` 为 `index.js` | 读文件 |
 
 > 注意：`/proc/<pid>/environ` **不能**用来判断 BASH_ENV（运行时改环境不进 exec 快照），别据此下结论。
@@ -86,6 +91,10 @@
 3. 变异版必须仍在容器内，**不得**影响生产副本。
 
 如果变异版也全绿，说明套件对该类缺陷无判别力——按失败上报，不要放过。
+
+变异版允许**提前终止**：守卫失效后，某些「杀替身」用例会真的杀掉替身、后续用例前置条件不成立，
+harness 可能以非零码退出或没有 `summary.json`。判定标准是「终止前已出现 FAIL 且原因指向未拦截」，
+并用 `cases.jsonl` 里「有 begin 无 end」的记录说明终止位置；不要求逐组都跑到。
 
 ## 7. 退出准则
 

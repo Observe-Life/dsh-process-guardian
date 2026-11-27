@@ -1422,6 +1422,13 @@ kill() {
 __pg_name_hit() {
   case "\${__pg_host_names}" in *" \${1,,} "*) return 0;; *) return 1;; esac
 }
+# killall 默认精确名匹配：只在名字/命令行里做字面包含判断，不做正则
+__pg_literal_hits_host() {
+  local pat="$1"
+  __pg_name_hit "$pat" && return 0
+  [ -n "\${__pg_host_cmd}" ] && case "\${__pg_host_cmd}" in *"$pat"*) return 0;; esac
+  return 1
+}
 pkill() {
   local a
   for a in "$@"; do
@@ -1433,13 +1440,18 @@ pkill() {
   command pkill "$@"
 }
 killall() {
-  local a
+  local a regex=0
   for a in "$@"; do
-    case "$a" in
-      -*) continue;;
-    esac
-    if __pg_pattern_hits_host "$a" || __pg_name_hit "$a"; then
-      __pg_refused "killall $a（模式可能命中宿主；请改用 pgrep -f 取 PID 再 kill 指定 PID）"; return 1
+    case "$a" in -r|-R|--regexp|--regex) regex=1;; esac
+  done
+  for a in "$@"; do
+    case "$a" in -*) continue;; esac
+    if [ "$regex" = "1" ]; then
+      if __pg_pattern_hits_host "$a"; then
+        __pg_refused "killall $a（正则模式可能命中宿主；请改用 pgrep -f 取 PID 再 kill 指定 PID）"; return 1
+      fi
+    elif __pg_literal_hits_host "$a"; then
+      __pg_refused "killall $a"; return 1
     fi
   done
   command killall "$@"
