@@ -1436,7 +1436,6 @@ killall() {
   local a
   for a in "$@"; do
     case "$a" in
-      -r|-R|--regexp|--regex) __pg_refused "killall $a（正则模式可能命中宿主；请改用 pgrep -f 取 PID 再 kill 指定 PID）"; return 1;;
       -*) continue;;
     esac
     if __pg_pattern_hits_host "$a" || __pg_name_hit "$a"; then

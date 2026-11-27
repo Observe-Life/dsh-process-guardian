@@ -15,14 +15,19 @@
 >
 > 安装：`dsh plugin --profile web add github:Observe-Life/dsh-process-guardian`。
 >
-> 边界（明文声明，这不是安全边界）：只覆盖 **bash** 且仅 Linux（依赖 `/proc`）。`/bin/sh`
-> （dash）不读 `BASH_ENV`，`sh -c 'kill …'` 直接绕过；`command kill`、`builtin kill`、
-> `unset -f kill`、`/bin/kill`、`env -i`、`pgrep | xargs kill`、python/perl/node 里的
-> `os.kill` 同样绕过；`pkill`/`killall` 的模式是正则，只有「该模式确实能匹配到宿主」或写法
-> 非法时才拒绝，正常清理模式照常放行（若被拒，改用 `pgrep -f …` 取 PID 再 `kill <pid>`）；
-> 交互式 shell（终端工具）不读 `BASH_ENV`；守卫脚本是宿主 HOME 下的普通文件，能写文件就能改。
-> 它要防的是「模型误杀宿主」这类事故，不是对抗刻意绕过的攻击者——后者需要 OS 级隔离
-> （PID 命名空间容器）。
+> 边界（明文声明，这不是安全边界）：只覆盖 **bash** 且仅 Linux（依赖 `/proc`）。不覆盖的族分两类：
+> **A 类（守卫没被加载）** `sh`/dash、`env -i`、`env -u BASH_ENV`、`unset BASH_ENV` /
+> `export -n BASH_ENV`（只影响后续子 shell）、命令前置 `BASH_ENV=/dev/null`、`bash -p`、
+> `bash --posix`、交互式 shell（终端工具），以及 python/perl/node 里直接 `os.kill`；**B 类（加载了但绕过垫片）** `command kill`、`builtin kill`、`unset -f kill`、
+> `/bin/kill` 等绝对路径、`pgrep | xargs kill`。
+> 措辞要说准：这些只说明**运行时层不覆盖，不等于端到端穿透**——命令文本里若是字面宿主
+> PID/进程组/`$PPID`，静态层仍先拦；只有「变量构造的目标 + A 类写法」才两层都过
+> （2026-11-27 独立验收实测：`env -u BASH_ENV` 可端到端穿透）。要挡刻意绕过只能靠 OS 级隔离
+> （PID 命名空间容器），函数垫片挡不住「先抹环境再动手」。
+> `pkill` 的模式是正则、`killall` 默认精确名匹配（带 `-r` 才是正则）：判定标准统一是「该模式
+> 能不能命中宿主」，命中或写法非法才拒绝，正常清理模式照常放行（若被拒，改用 `pgrep -f …`
+> 取 PID 再 `kill <pid>`）。守卫脚本是宿主 HOME 下的普通
+> 文件，能写文件就能改。它防的是「模型误杀宿主」这类事故，不是对抗刻意绕过的攻击者。
 
 ### Post-install smoke test (after restarting dsh web)
 

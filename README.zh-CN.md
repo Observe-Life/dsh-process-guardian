@@ -18,12 +18,25 @@
 一旦插件启动失败，`ctx.shell` 无人提供，`bash` 工具会整体消失。v0.3 是纯加法，插件失效最多是
 「没有运行时拦截面」，命令执行永远不受影响。
 
-**边界（明文声明，这不是安全边界）**：只覆盖 bash、且仅 Linux（依赖 `/proc`）。`sh`（dash）
-不读 `BASH_ENV`，`sh -c 'kill …'` 直接绕过；`command kill`、`/bin/kill`、`env -i`、
-`pgrep | xargs kill`、`builtin kill`、`unset -f kill`、解释器里的 `os.kill` 同样绕过；
-`pkill`/`killall` 的模式是正则，带元字符的模式一律拒绝（请改成 `pgrep -f …` 取 PID 再 `kill`）；
-终端工具（交互式 shell）不读 `BASH_ENV`；
-守卫脚本是普通文件，能写文件就能改。它防的是事故，不是刻意绕过的攻击者——后者要靠 PID 命名空间容器。
+**边界（明文声明，这不是安全边界）**：只覆盖 bash、且仅 Linux（依赖 `/proc`）。不覆盖的族分两类：
+
+- **A 类：守卫根本没被加载。** `sh`（dash）、`env -i`、`env -u BASH_ENV`、
+  `unset BASH_ENV` / `export -n BASH_ENV`（只影响后续子 shell）、命令前置 `BASH_ENV=/dev/null`、
+  `bash -p`（特权模式不读 `BASH_ENV`）、`bash --posix`（POSIX 模式改用 `ENV`，非交互实测也不加载）、
+  终端工具（交互式 shell）；以及在 python/perl/node 里直接 `os.kill`（根本不经过 shell）。
+- **B 类：bash 加载了脚本，但绕过了函数垫片。** `command kill`、`builtin kill`、`unset -f kill`、
+  `/bin/kill` 等绝对路径、以及 `pgrep | xargs kill` 里 xargs 调的是可执行文件。
+
+两点要说准：①上面这些**只说明运行时层不覆盖，不等于端到端一定能穿透**——如果命令文本里是
+**字面**宿主 PID/进程组/`$PPID`，静态层仍会先拦住；**只有「变量/命令替换构造的目标」加上 A 类写法**
+才能两层都过去（2026-11-27 的独立验收实测确认了 `env -u BASH_ENV` 这条端到端路径）。
+②要彻底挡住刻意绕过，只能在操作系统层面隔离（PID 命名空间容器），函数垫片做不到——
+因为 `BASH_ENV` 由子进程自己掌控，任何 shell 函数都挡不住「先把环境抹掉再动手」。
+
+`pkill` 的模式是正则、`killall` 默认按精确名匹配（带 `-r` 时按正则）：判定标准统一是
+「该模式能不能命中宿主」，命中或写法非法才拒绝，正常清理模式照常放行
+（若被拒，改用 `pgrep -f …` 取 PID 再 `kill <pid>`）。守卫脚本是宿主 HOME 下的普通文件，
+能写文件就能改。它防的是「模型误杀宿主」这类事故，不是对抗刻意绕过的攻击者。
 
 ### 装好后自检（重启 dsh web 之后）
 

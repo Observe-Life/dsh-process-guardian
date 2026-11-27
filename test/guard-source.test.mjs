@@ -202,6 +202,11 @@ testLinux("能命中宿主的正则 pkill/killall -> 拒绝；命不中的正常
   assert.match(danglingDot.stderr, /拒绝对/, "n.de 能匹配 node，必须拒");
   const killallRegex = await runBash("killall -r node");
   assert.match(killallRegex.stderr, /拒绝对/);
+  const killallRegexVar = await runBash(`pat='node|dsh'; killall -r "$pat"`);
+  assert.match(killallRegexVar.stderr, /拒绝对/);
+  // 正则模式本身不构成拒绝理由：判断标准是「能不能命中宿主」，与是否带 -r 无关
+  const killallRegexBenign = await runBash("killall -r myapp-not-running");
+  assert.doesNotMatch(killallRegexBenign.stderr, /拒绝对/);
   // 绝不可能命中宿主的正常清理模式不能被误拒（只断言没有守卫拒绝消息）
   const nextDev = await runBash(`pkill -f 'next dev'`);
   assert.doesNotMatch(nextDev.stderr, /拒绝对/);

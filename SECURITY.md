@@ -19,9 +19,20 @@ Known limits of the runtime layer, by construction:
 - bash only — `/bin/sh` (dash) does not read `BASH_ENV`, so `sh -c 'kill …'` bypasses it;
 - Linux only — it reads `/proc` (many containers have no `ps`); on other platforms the plugin
   logs a warning and installs only the text layer;
-- not covered: `command kill`, absolute paths (`/bin/kill`), `env -i`, `pgrep | xargs kill`,
-  `os.kill` inside python/perl/node, interactive shells (the terminal tool), and any command
-  whose target is computed after the shell hands off to another program;
+- family A — the guard is never loaded: `sh`/dash, `env -i`, `env -u BASH_ENV`,
+  `unset BASH_ENV` / `export -n BASH_ENV` (affects nested shells only), an inline
+  `BASH_ENV=/dev/null` prefix, `bash -p`, `bash --posix`, interactive shells (the terminal
+  tool), and `os.kill` inside python/perl/node (no shell involved);
+- family B — the script is loaded but the shim is bypassed: `command kill`, `builtin kill`,
+  `unset -f kill`, absolute paths (`/bin/kill`), and `pgrep | xargs kill`;
+- `pkill` patterns are regular expressions and `killall` matches exact names by default
+  (`-r` switches it to regex); both are refused only when the pattern can actually reach the
+  host or is malformed;
+- these describe what the **runtime layer** misses, not automatic end-to-end bypass: a literal
+  host PID / process group / `$PPID` is still caught by the text layer. Only "variable-built
+  target + family A" gets through both layers (`env -u BASH_ENV` was confirmed end-to-end on
+  2026-11-27). Defending against deliberate evasion needs OS-level isolation such as a PID
+  namespace container — no shell shim can stop "clear the environment first, then signal";
 - the generated script is a regular file in the host's `HOME`: any process able to write there can
   modify or remove the guard. It is written once when the plugin loads (named after the host PID),
   so a modification stays in effect until the next DSH start;
