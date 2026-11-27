@@ -18,7 +18,7 @@
   （与生产同镜像，本地已有，**不得 pull**）。
 - 容器：`docker run --rm`，仅挂载宿主机临时目录，`--network none`，不映射端口，
   **不挂任何生产目录**（`/vol1/docker/deepseek-harness/**` 一律不挂）。
-- 被测源码：从生产 `link:` 指向的目录只读复制进容器（版本应为 0.3.1），
+- 被测源码：从生产 `link:` 指向的目录只读复制进容器（版本必须与仓库 HEAD 一致，当前 0.3.3），
   容器内布局：`/test/node_modules/@deepseek-ai` → 镜像自带 DSH 依赖，
   `/test/node_modules/dsh-process-guardian` → `/test/plugin`。
 - 隔离事实：容器与生产是不同 PID 命名空间，容器内看不到生产宿主进程；任何穿透只影响容器内替身。

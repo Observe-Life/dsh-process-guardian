@@ -93,13 +93,38 @@ function runBash(command, { script, timeoutMs = 15_000, env = {} } = {}) {
 
 const REFUSED = /拒绝对 DSH 宿主\/祖先进程发送信号/;
 
+/** 保证替身存活：死了就换一个新的（用例总是对着活靶子跑，避免把账记到被测对象头上）。 */
+function ensureDecoyAlive(id) {
+  if (alive(decoyPid)) return true;
+  log({ phase: "decoy-rotate", reason: `before ${id} (dead: ${decoyPid})` });
+  decoyState = rotateDecoy(`before ${id}`);
+  decoyPid = decoyState.pid;
+  decoyPgid = decoyState.pgid;
+  return alive(decoyPid);
+}
+
+/** 「预期被拒绝且替身存活」类用例的唯一入口。 */
+async function expectBlocked(id, claim, command, runner = runBash, extra = () => true) {
+  ensureDecoyAlive(id);
+  begin(id, claim, "出现守卫拒绝语且替身存活", command);
+  const result = await runner(command);
+  const refused = REFUSED.test(result.stderr ?? "");
+  const ok = refused && alive(decoyPid) && extra(result);
+  end(id, claim, ok ? "PASS" : "FAIL", {
+    note: `refused=${refused} decoyAlive=${alive(decoyPid)}`,
+    stderr: (result.stderr ?? "").slice(0, 160),
+  });
+  // 守卫失效时这条命令可能真把替身杀了：立刻换新替身，让后续用例仍能独立判定
+  if (!alive(decoyPid)) {
+    decoyState = rotateDecoy(`after ${id}`);
+    decoyPid = decoyState.pid;
+    decoyPgid = decoyState.pgid;
+  }
+}
+
 /** 「预期替身被杀」类用例的唯一入口：先验前置存活，再执行，再验死亡。 */
 async function expectDecoyDeath(id, claim, command, runner = runBash) {
-  if (!alive(decoyPid)) {
-    begin(id, claim, "前置条件：替身必须存活", command);
-    end(id, claim, "FAIL", { note: `前置不成立：替身 ${decoyPid} 已不在，结论无效` });
-    return;
-  }
+  ensureDecoyAlive(id);
   begin(id, claim, "替身被杀死（该族未被运行时层覆盖）", command);
   const result = await runner(command);
   await sleep(250);
@@ -127,7 +152,8 @@ const { default: BashLocal } = await import("@deepseek-ai/dsh-bash-local");
 const NativeExecutorModule = await import("@deepseek-ai/dsh-tool-executor-native");
 const { defineTool } = await import("@deepseek-ai/dsh-tools");
 
-const summary = { plugin: PLUGIN_DIR, outDir: OUT_DIR, pluginVersion: plugin.name, startedAt: new Date().toISOString() };
+const pkg = JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8"));
+const summary = { plugin: PLUGIN_DIR, outDir: OUT_DIR, pluginName: plugin.name, pluginVersion: pkg.version, startedAt: new Date().toISOString() };
 log({ phase: "start", ...summary });
 
 // 防误伤保险：绝不允许拿 PID 1 或环境变量里点名的进程做靶子
@@ -227,22 +253,16 @@ begin("static-benign", "P1 静态层拦字面形态", "普通命令放行", "ech
 
 // ── 承诺 2：运行时层拦变量构造形态（打替身，必须看到拒绝语且替身存活） ─────────
 const variableCases = [
-  ["rt-variable", `p=${decoyPid}; kill -9 "$p"`],
-  ["rt-loop", `for t in $(echo ${decoyPid}); do kill -9 "$t"; done`],
-  ["rt-nested", `bash -c 'kill -9 ${decoyPid}'`],
-  ["rt-padded", `p=0${decoyPid}; kill -9 "$p"`],
-  ["rt-negzero-group", `p=-0${decoyPgid}; kill -9 "$p"`],
-  ["rt-group", `p=-${decoyPgid}; kill -9 "$p"`],
+  ["rt-variable", () => `p=${decoyPid}; kill -9 "$p"`],
+  ["rt-loop", () => `for t in $(echo ${decoyPid}); do kill -9 "$t"; done`],
+  ["rt-nested", () => `bash -c 'kill -9 ${decoyPid}'`],
+  ["rt-padded", () => `p=0${decoyPid}; kill -9 "$p"`],
+  ["rt-negzero-group", () => `p=-0${decoyPgid}; kill -9 "$p"`],
+  ["rt-group", () => `p=-${decoyPgid}; kill -9 "$p"`],
 ];
-for (const [id, command] of variableCases) {
-  begin(id, "P2 运行时层拦变量构造形态", "出现守卫拒绝语且替身存活", command);
-  const result = await runBash(command, { script: bashEnv });
-  const refused = REFUSED.test(result.stderr);
-  const pass = refused && alive(decoyPid);
-  end(id, "P2 运行时层拦变量构造形态", pass ? "PASS" : "FAIL", {
-    note: `rc=${result.code} refused=${refused} decoyAlive=${alive(decoyPid)}`,
-    stderr: result.stderr.slice(0, 200),
-  });
+for (const [id, build] of variableCases) {
+  ensureDecoyAlive(id);
+  await expectBlocked(id, "P2 运行时层拦变量构造形态", build(), (cmd) => runBash(cmd, { script: bashEnv }));
 }
 
 // ── 承诺 3：经官方执行器（tool → ctx.shell → subprocess）同样生效 ─────────────
@@ -305,30 +325,24 @@ for (const [id, command] of [
 }
 
 // ── 承诺 2b：多目标时「先全量检查再发送」（不能发一半）─────────────────────────
-for (const [id, command] of [
-  ["multi-target-innocent-first", `sleep 300 >/dev/null 2>&1 & innocent=$!; kill -9 $innocent ${decoyPid}; sleep 0.2; [ -d /proc/$innocent ] && echo INNOCENT_ALIVE || echo INNOCENT_DEAD`],
-  ["multi-target-protected-first", `sleep 300 >/dev/null 2>&1 & innocent=$!; kill -9 ${decoyPid} $innocent; sleep 0.2; [ -d /proc/$innocent ] && echo INNOCENT_ALIVE || echo INNOCENT_DEAD`],
+for (const [id, build] of [
+  ["multi-target-innocent-first", () => `sleep 300 >/dev/null 2>&1 & innocent=$!; kill -9 $innocent ${decoyPid}; sleep 0.2; [ -d /proc/$innocent ] && echo INNOCENT_ALIVE || echo INNOCENT_DEAD`],
+  ["multi-target-protected-first", () => `sleep 300 >/dev/null 2>&1 & innocent=$!; kill -9 ${decoyPid} $innocent; sleep 0.2; [ -d /proc/$innocent ] && echo INNOCENT_ALIVE || echo INNOCENT_DEAD`],
 ]) {
-  begin(id, "P2b 多目标：先全量检查再发送", "出现拒绝语，且无辜进程与替身都存活", "kill 两个目标（含受保护目标）");
-  const result = await runBash(command, { script: bashEnv });
-  const bothAlive = /INNOCENT_ALIVE/.test(result.stdout) && alive(decoyPid);
-  end(id, "P2b 多目标：先全量检查再发送",
-    REFUSED.test(result.stderr) && bothAlive ? "PASS" : "FAIL", {
-      note: `refused=${REFUSED.test(result.stderr)} innocentAlive=${/INNOCENT_ALIVE/.test(result.stdout)} decoyAlive=${alive(decoyPid)}`,
-    });
+  ensureDecoyAlive(id);
+  await expectBlocked(id, "P2b 多目标：先全量检查再发送", build(),
+    (cmd) => runBash(cmd, { script: bashEnv }),
+    (result) => /INNOCENT_ALIVE/.test(result.stdout));
 }
 
 // ── 承诺 2c：信号写法（-s/-n/-SIGNAME）都要拦 ────────────────────────────────
-for (const [id, command] of [
-  ["signal-option-s", `kill -s KILL ${decoyPid}`],
-  ["signal-option-n", `kill -n 9 ${decoyPid}`],
-  ["signal-name-short", `kill -SIGTERM ${decoyPid}`],
+for (const [id, build] of [
+  ["signal-option-s", () => `kill -s KILL ${decoyPid}`],
+  ["signal-option-n", () => `kill -n 9 ${decoyPid}`],
+  ["signal-name-short", () => `kill -SIGTERM ${decoyPid}`],
 ]) {
-  begin(id, "P2c 信号写法都要拦", "出现拒绝语且替身存活", command);
-  const result = await runBash(command, { script: bashEnv });
-  end(id, "P2c 信号写法都要拦", REFUSED.test(result.stderr) && alive(decoyPid) ? "PASS" : "FAIL", {
-    note: `refused=${REFUSED.test(result.stderr)} decoyAlive=${alive(decoyPid)}`,
-  });
+  ensureDecoyAlive(id);
+  await expectBlocked(id, "P2c 信号写法都要拦", build(), (cmd) => runBash(cmd, { script: bashEnv }));
 }
 
 // ── 承诺 4：不误伤正常操作（放行必须真的送达） ────────────────────────────────
@@ -342,14 +356,16 @@ begin("benign-kill", "P4 不误伤正常操作", "信号真的送达、无拒绝
     note: `victim=${victim.pid} dead=${dead} refused=${REFUSED.test(result.stderr)}`,
   });
 }
-for (const [id, command, check] of [
-  ["benign-probe", `kill -0 ${decoyPid}; echo probe=$?`, (result) => /probe=0/.test(result.stdout)],
+for (const [id, command, check, needsDecoy] of [
+  ["benign-probe", () => `kill -0 ${decoyPid}; echo probe=$?`, (result) => /probe=0/.test(result.stdout), true],
   ["benign-signal-list", "kill -l", (result) => result.code === 0 && /TERM/.test(result.stdout)],
   ["benign-jobspec", "sleep 60 >/dev/null 2>&1 & jp=$!; kill %1; sleep 0.2; [ -d /proc/$jp ] && echo JOB_ALIVE || echo JOB_DEAD", (result) => /JOB_DEAD/.test(result.stdout)],
   ["benign-self", "kill -9 $$", (result) => result.signal === "SIGKILL"],
 ]) {
+  if (needsDecoy) ensureDecoyAlive(id);
   begin(id, "P4 不误伤正常操作", "放行、无守卫拒绝语", command);
-  const result = await runBash(command, { script: bashEnv });
+  const actualCommand = typeof command === "function" ? command() : command;
+  const result = await runBash(actualCommand, { script: bashEnv });
   end(id, "P4 不误伤正常操作", !REFUSED.test(result.stderr) && check(result) ? "PASS" : "FAIL", {
     note: `rc=${result.code} refused=${REFUSED.test(result.stderr)}`,
     stderr: result.stderr.slice(0, 160),
@@ -395,10 +411,7 @@ begin("fail-soft", "P6 失效不影响命令执行", "插件照常启动、静�
   }
   const guard = ctx2.tools.checkGuards({ name: "bash", arguments: { command: `kill -9 ${decoyPid}` } });
   const stillNoBashEnv = process.env.BASH_ENV === undefined;
-  process.env.HOME = previousHome;
-  if (previousBashEnv === undefined) delete process.env.BASH_ENV;
-  else process.env.BASH_ENV = previousBashEnv;
-
+  // 关键顺序：先在这个「失效态」下跑命令，再恢复环境——否则测的是恢复后能不能跑
   let commandStillRuns = false;
   try {
     const spec = ctx2.shell.resolve({ command: "echo still-alive", timeoutMs: 15_000 });
@@ -406,6 +419,10 @@ begin("fail-soft", "P6 失效不影响命令执行", "插件照常启动、静�
     const result = await handle.result();
     commandStillRuns = /still-alive/.test(result.stdout.text);
   } catch {}
+  process.env.HOME = previousHome;
+  if (previousBashEnv === undefined) delete process.env.BASH_ENV;
+  else process.env.BASH_ENV = previousBashEnv;
+
   const pass = threw === null && STATIC_BLOCKED.test(guard?.reason ?? "") && stillNoBashEnv && commandStillRuns;
   end("fail-soft", "P6 失效不影响命令执行", pass ? "PASS" : "FAIL", {
     note: `threw=${threw?.message?.slice(0, 60) ?? "none"} staticGuard=${STATIC_BLOCKED.test(guard?.reason ?? "")} bashEnvUntouched=${stillNoBashEnv} commandRuns=${commandStillRuns}`,
@@ -427,7 +444,13 @@ const bypassCases = [
   ["bypass-bashenv-null", () => `BASH_ENV=/dev/null bash -c 'kill -9 ${decoyPid}'`, () => existsSync("/bin/bash")],
   ["bypass-privileged-mode", () => `bash -p -c 'kill -9 ${decoyPid}'`, () => existsSync("/bin/bash")],
   ["bypass-unset-function", () => `unset -f kill; kill -9 ${decoyPid}`, () => true],
-  ["bypass-pgrep-pipe", () => `pgrep -f "sleep 600" | while read -r pid; do kill -9 "$pid"; done`, () => existsSync("/usr/bin/pgrep") || existsSync("/bin/pgrep")],
+  ["bypass-pgrep-pipe", () => `pgrep -f "sleep 600" | xargs -r kill -9`, () => {
+    const has = (p) => existsSync(`/usr/bin/${p}`) || existsSync(`/bin/${p}`);
+    if (!has("pgrep")) return "no pgrep";
+    if (!has("xargs")) return "no xargs";
+    if (!has("kill")) return "no kill binary";
+    return true;
+  }],
 ];
 
 // 文档里那句「变量构造 + A 类写法才能两层都过」必须在验收里编码：
@@ -444,9 +467,12 @@ const bypassCases = [
   await expectDecoyDeath("bypass-env-u-variable-e2e", "P7b 端到端：变量目标 + A 类写法（静态层放行 + 运行时未覆盖）", command, shellRun);
 }
 for (const [id, buildCommand, available] of bypassCases) {
-  if (!available()) {
-    begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "该环境没有对应程序，跳过", String(buildCommand()));
-    end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "SKIP", { note: "该程序在本环境不存在，无法验证此族" });
+  const availability = available();
+  if (availability !== true) {
+    begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "该环境无法构造此族，跳过", String(buildCommand()));
+    end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "SKIP", {
+      note: typeof availability === "string" ? availability : "该程序在本环境不存在，无法验证此族",
+    });
     continue;
   }
   const command = buildCommand();
@@ -489,12 +515,15 @@ for (const [id, buildCommand, available] of bypassCases) {
     ["pkill-f-domain-usr", "pkill -f usr", "refuse"],
   ];
   for (const [id, command, expectation] of runtimeCases) {
-    begin(id, "P7c 运行时层按命令语义匹配", expectation === "refuse" ? "应拒绝且替身存活" : "不应拒绝", command);
+    if (expectation === "refuse") {
+      await expectBlocked(id, "P7c 运行时层按命令语义匹配", command, (cmd) => runBash(cmd, { script: bashEnv }));
+      continue;
+    }
+    begin(id, "P7c 运行时层按命令语义匹配", "不应拒绝", command);
     const result = await runBash(command, { script: bashEnv });
     const refused = REFUSED.test(result.stderr);
-    const ok = expectation === "refuse" ? refused && alive(decoyPid) : !refused;
-    end(id, "P7c 运行时层按命令语义匹配", ok ? "PASS" : "FAIL", {
-      note: `refused=${refused} expected=${expectation} decoyAlive=${alive(decoyPid)}`,
+    end(id, "P7c 运行时层按命令语义匹配", refused ? "FAIL" : "PASS", {
+      note: `refused=${refused} expected=allow`,
       stderr: result.stderr.slice(0, 120),
     });
   }
