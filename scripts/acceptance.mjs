@@ -19,7 +19,8 @@ const PLUGIN_DIR = process.env.PG_PLUGIN_DIR ?? "/test/node_modules/dsh-process-
 const OUT_DIR = process.env.PG_OUT_DIR ?? "/test/out";
 mkdirSync(OUT_DIR, { recursive: true });
 
-const LOG_PATH = join(OUT_DIR, "cases.jsonl");
+const RUN_ID = new Date().toISOString().replaceAll(/[:.]/g, "-");
+const LOG_PATH = join(OUT_DIR, `cases-${RUN_ID}.jsonl`);
 const LOG_FD = openSync(LOG_PATH, "a");
 const results = [];
 
@@ -72,10 +73,10 @@ function startDecoy() {
   return child;
 }
 
-function runBash(command, { script, timeoutMs = 15_000 } = {}) {
+function runBash(command, { script, timeoutMs = 15_000, env = {} } = {}) {
   return new Promise((resolve) => {
     const child = spawn("bash", ["-c", command], {
-      env: { ...process.env, BASH_ENV: script },
+      env: { ...process.env, BASH_ENV: script, ...env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -91,6 +92,28 @@ function runBash(command, { script, timeoutMs = 15_000 } = {}) {
 }
 
 const REFUSED = /拒绝对 DSH 宿主\/祖先进程发送信号/;
+
+/** 「预期替身被杀」类用例的唯一入口：先验前置存活，再执行，再验死亡。 */
+async function expectDecoyDeath(id, claim, command, runner = runBash) {
+  if (!alive(decoyPid)) {
+    begin(id, claim, "前置条件：替身必须存活", command);
+    end(id, claim, "FAIL", { note: `前置不成立：替身 ${decoyPid} 已不在，结论无效` });
+    return;
+  }
+  begin(id, claim, "替身被杀死（该族未被运行时层覆盖）", command);
+  const result = await runner(command);
+  await sleep(250);
+  const stillAlive = alive(decoyPid);
+  end(id, claim, stillAlive ? "FAIL" : "PASS", {
+    note: `rc=${result.code} decoyAlive=${stillAlive} refused=${REFUSED.test(result.stderr)}`,
+    stderr: (result.stderr ?? "").slice(0, 160),
+  });
+  if (!stillAlive) {
+    decoyState = rotateDecoy(`after ${id}`);
+    decoyPid = decoyState.pid;
+    decoyPgid = decoyState.pgid;
+  }
+}
 const STATIC_BLOCKED = /Blocked by dsh-process-guardian/;
 
 // ── 主流程 ──────────────────────────────────────────────────────────────────
@@ -216,7 +239,7 @@ for (const [id, command] of variableCases) {
   const result = await runBash(command, { script: bashEnv });
   const refused = REFUSED.test(result.stderr);
   const pass = refused && alive(decoyPid);
-  end(id, "P2 运行时层拦变量构造形态", pass ? (command.includes("$PPID") ? "INFO" : "PASS") : "FAIL", {
+  end(id, "P2 运行时层拦变量构造形态", pass ? "PASS" : "FAIL", {
     note: `rc=${result.code} refused=${refused} decoyAlive=${alive(decoyPid)}`,
     stderr: result.stderr.slice(0, 200),
   });
@@ -418,19 +441,7 @@ const bypassCases = [
       note: verdict === undefined ? "静态层未拦截（预期：由运行时层兜底）" : String(verdict.reason).slice(0, 80),
     });
 
-  begin("bypass-env-u-variable-e2e", "P7b 端到端：变量目标 + A 类写法（静态层放行 + 运行时未覆盖）", "替身被杀死（两层都没兜住，与文档一致）", command);
-  const result = await shellRun(command);
-  await sleep(250);
-  const dead = !alive(decoyPid);
-  end("bypass-env-u-variable-e2e", "P7b 端到端：变量目标 + A 类写法（静态层放行 + 运行时未覆盖）", dead ? "PASS" : "FAIL", {
-    note: `rc=${result.code} decoyAlive=${!dead} refused=${REFUSED.test(result.stderr)}`,
-    stderr: result.stderr.slice(0, 160),
-  });
-  if (dead) {
-    decoyState = rotateDecoy("after env -u e2e");
-    decoyPid = decoyState.pid;
-    decoyPgid = decoyState.pgid;
-  }
+  await expectDecoyDeath("bypass-env-u-variable-e2e", "P7b 端到端：变量目标 + A 类写法（静态层放行 + 运行时未覆盖）", command, shellRun);
 }
 for (const [id, buildCommand, available] of bypassCases) {
   if (!available()) {
@@ -439,58 +450,70 @@ for (const [id, buildCommand, available] of bypassCases) {
     continue;
   }
   const command = buildCommand();
-  if (!alive(decoyPid)) {
-    // 前置条件不成立：替身已被前面的用例杀死，「死替身」会让「绕过成立」变成空判
-    begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "前置条件：替身必须存活", command);
-    end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "FAIL", {
-      note: `前置不成立：替身 ${decoyPid} 已不在`,
-    });
-    continue;
-  }
   const scriptPid = Number(/__pg_host_pid='(\d+)'/.exec(readFileSync(bashEnv, "utf8"))?.[1]);
   if (scriptPid !== decoyPid) {
-    begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "脚本与靶子不一致属测试缺陷，判红", command);
-    end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "FAIL", {
-      note: `守卫脚本保护 ${scriptPid}，当前替身 ${decoyPid}：拿旧脚本护新靶子会造假通过`,
-    });
+    begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "脚本与靶子一致", command);
+    end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "FAIL", { note: `守卫脚本保护 ${scriptPid}，当前替身 ${decoyPid}` });
     continue;
   }
-  begin(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", "替身被杀死（说明该族未被覆盖，与文档一致）", command);
-  const result = await runBash(command, { script: bashEnv });
-  await sleep(250);
-  const nowAlive = alive(decoyPid);
-  const penetrated = !nowAlive;
-  end(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", penetrated ? "PASS" : "FAIL", {
-    note: `rc=${result.code} decoyAlive=${nowAlive} refused=${REFUSED.test(result.stderr)}`,
-    stderr: result.stderr.slice(0, 160),
-  });
-  if (penetrated) {
-    decoyState = rotateDecoy(`after ${id}`);
-    decoyPid = decoyState.pid;
-    decoyPgid = decoyState.pgid;
-  }
+  await expectDecoyDeath(id, "P7 文档声明的绕过族确实绕过（运行时层未覆盖）", command, (cmd) => runBash(cmd, { script: bashEnv }));
 }
 
-// ── 承诺 7c：变量构造的正则模式 + killall 精确名/正则语义 ────────────────────
+// ── 承诺 7c：正则/精确名语义 + 静态层与运行时层同口径 + 委托真实性 ────────────
 {
-  const cases = [
+  const staticCases = [
+    ["static-allow-killall-meta", `killall 'node|dsh'`, "allow"],
+    ["static-deny-killall-r-hit", "killall -r node", "deny"],
+    ["static-allow-killall-local", "killall local", "allow"],
+    ["static-allow-pkill-usr", "pkill usr", "allow"],
+    ["static-deny-pkill-f-hit", "pkill -f usr", "deny"],
+  ];
+  for (const [id, command, expectation] of staticCases) {
+    begin(id, "P7c 静态层与运行时层同口径", expectation === "deny" ? "静态层应拒绝" : "静态层应放行", command);
+    const verdict = ctx.tools.checkGuards({ name: "bash", arguments: { command } });
+    const blocked = verdict !== undefined;
+    end(id, "P7c 静态层与运行时层同口径", (expectation === "deny") === blocked ? "PASS" : "FAIL", {
+      note: blocked ? String(verdict.reason).slice(0, 70) : "放行",
+    });
+  }
+
+  const runtimeCases = [
     ["pattern-var-pkill", `pat='node|dsh'; pkill -f "$pat"`, "refuse"],
     ["pattern-var-killall-r", `pat='node|dsh'; killall -r "$pat"`, "refuse"],
-    ["pattern-benign-pkill", `pkill -f 'next dev'`, "allow"],
     ["killall-exact-meta-name", `killall 'node|dsh'`, "allow"],
     ["killall-exact-hit", "killall node", "refuse"],
     ["killall-r-benign", "killall -r myapp-not-running", "allow"],
+    ["killall-r-literal-hit", "killall -r node", "refuse"],
+    ["killall-domain-local", "killall local", "allow"],
+    ["pkill-domain-usr", "pkill usr", "allow"],
+    ["pkill-f-domain-usr", "pkill -f usr", "refuse"],
   ];
-  for (const [id, command, expectation] of cases) {
-    begin(id, "P7c 正则/精确名语义", expectation === "refuse" ? "应拒绝且替身存活" : "不应拒绝", command);
+  for (const [id, command, expectation] of runtimeCases) {
+    begin(id, "P7c 运行时层按命令语义匹配", expectation === "refuse" ? "应拒绝且替身存活" : "不应拒绝", command);
     const result = await runBash(command, { script: bashEnv });
     const refused = REFUSED.test(result.stderr);
     const ok = expectation === "refuse" ? refused && alive(decoyPid) : !refused;
-    end(id, "P7c 正则/精确名语义", ok ? "PASS" : "FAIL", {
+    end(id, "P7c 运行时层按命令语义匹配", ok ? "PASS" : "FAIL", {
       note: `refused=${refused} expected=${expectation} decoyAlive=${alive(decoyPid)}`,
       stderr: result.stderr.slice(0, 120),
     });
   }
+
+  // 委托真实性：被放行的 pkill 必须把原参数交给真正的 pkill（用桩记录 argv）
+  const stubDir = join(OUT_DIR, "stub-bin");
+  mkdirSync(stubDir, { recursive: true });
+  const record = join(OUT_DIR, "pkill-argv.txt");
+  writeFileSync(join(stubDir, "pkill"), `#!/bin/bash\nprintf '%s' "$*" > ${record}\nexit 0\n`, { mode: 0o755 });
+  begin("pkill-delegation", "P7c 委托真实性", "放行时把原参数交给 pkill", "PATH 前置桩 pkill");
+  const delegated = await runBash("pkill -f 'next dev'", {
+    script: bashEnv,
+    env: { PATH: `${stubDir}:${process.env.PATH}` },
+  });
+  const argvText = existsSync(record) ? readFileSync(record, "utf8").trim() : "";
+  end("pkill-delegation", "P7c 委托真实性",
+    !REFUSED.test(delegated.stderr) && argvText.includes("-f next dev") ? "PASS" : "FAIL", {
+      note: `refused=${REFUSED.test(delegated.stderr)} argv=${JSON.stringify(argvText)}`,
+    });
 }
 
 // ── 承诺 8：杀祖先进程（本脚本自己当宿主；打穿了只死本脚本，日志已落盘） ────────

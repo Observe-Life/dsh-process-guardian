@@ -1322,7 +1322,9 @@ export function guardScriptPath(pid, home = homedir()) {
 export function guardScriptSource(identity) {
   const pid = String(identity.pid);
   const pgid = identity.pgid === undefined ? "" : String(identity.pgid);
-  const names = ` ${identity.processNames.map((name) => name.toLowerCase()).join(" ")} `;
+  // 进程名只保留 basename：killall/pkill 匹配的是 comm，不是可执行文件全路径；
+  // 保留全路径会让 "usr" 这类正常模式误命中 /usr/local/bin/node
+  const names = ` ${[...new Set(identity.processNames.map((name) => name.split("/").pop().toLowerCase()))].join(" ")} `;
   const cmd = identity.commandLine.slice(0, 400);
   return `# dsh-process-guardian 运行时垫片（每次 dsh 启动自动重写，勿手改）
 # 三个函数在参数展开之后拿到真实目标，再决定拒绝或转交 builtin。
@@ -1370,15 +1372,29 @@ __pg_num() {
     *) case "$v" in *[!0-9]*) return 1;; esac; printf '%s' "$((10#$v))";;
   esac
 }
-# pkill/killall 的模式是正则：用 bash 自带正则去试它到底能不能命中宿主，
-# 命中就拒；写法不合法也拒（宁可误拒也不放行）。
-__pg_pattern_hits_host() {
-  local pat="$1" rc=0
-  [[ "\${__pg_host_cmd}" =~ $pat ]] 2>/dev/null && return 0
-  [[ " \${__pg_host_names} " =~ $pat ]] 2>/dev/null && return 0
-  [[ "" =~ $pat ]] 2>/dev/null
-  rc=$?
-  [ "$rc" -eq 2 ] && return 0   # 写法非法的正则 -> 保守拒绝
+# 匹配域跟着命令语义走：
+#   killall        -> 进程名（默认字面、-r 正则）
+#   pkill          -> 进程名（正则），带 -f 才看完整命令行
+# 正则写法非法时一律保守拒绝。
+__pg_regex_status() {
+  [[ "" =~ $1 ]] 2>/dev/null
+  printf '%s' "$?"
+}
+__pg_name_regex_hit() {
+  # 逐个名字匹配：模式只该命中「某个进程名」，不能因为名字里带路径就整体命中
+  local name rc
+  for name in \${__pg_host_names}; do
+    [[ "$name" =~ $1 ]] 2>/dev/null && return 0
+  done
+  rc=$(__pg_regex_status "$1")
+  [ "$rc" = "2" ] && return 0
+  return 1
+}
+__pg_cmd_regex_hit() {
+  local rc
+  [[ "\${__pg_host_cmd}" =~ $1 ]] 2>/dev/null && return 0
+  rc=$(__pg_regex_status "$1")
+  [ "$rc" = "2" ] && return 0
   return 1
 }
 kill() {
@@ -1422,18 +1438,14 @@ kill() {
 __pg_name_hit() {
   case "\${__pg_host_names}" in *" \${1,,} "*) return 0;; *) return 1;; esac
 }
-# killall 默认精确名匹配：只在名字/命令行里做字面包含判断，不做正则
-__pg_literal_hits_host() {
-  local pat="$1"
-  __pg_name_hit "$pat" && return 0
-  [ -n "\${__pg_host_cmd}" ] && case "\${__pg_host_cmd}" in *"$pat"*) return 0;; esac
-  return 1
-}
 pkill() {
-  local a
+  local a full=0
+  for a in "$@"; do
+    case "$a" in -f|--full) full=1;; esac
+  done
   for a in "$@"; do
     case "$a" in -*) continue;; esac
-    if __pg_pattern_hits_host "$a" || __pg_name_hit "$a"; then
+    if __pg_name_regex_hit "$a" || { [ "$full" = "1" ] && __pg_cmd_regex_hit "$a"; }; then
       __pg_refused "pkill $a（模式可能命中宿主；请改用 pgrep -f 取 PID 再 kill 指定 PID）"; return 1
     fi
   done
@@ -1447,10 +1459,10 @@ killall() {
   for a in "$@"; do
     case "$a" in -*) continue;; esac
     if [ "$regex" = "1" ]; then
-      if __pg_pattern_hits_host "$a"; then
+      if __pg_name_regex_hit "$a"; then
         __pg_refused "killall $a（正则模式可能命中宿主；请改用 pgrep -f 取 PID 再 kill 指定 PID）"; return 1
       fi
-    elif __pg_literal_hits_host "$a"; then
+    elif __pg_name_hit "$a"; then
       __pg_refused "killall $a"; return 1
     fi
   done

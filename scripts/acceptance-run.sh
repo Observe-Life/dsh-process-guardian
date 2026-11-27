@@ -6,10 +6,15 @@ set -u
 IMG=ghcr.io/observe-life/dsh@sha256:ee1ee680d5f9a4cddea88df2596772c7aeef144090f598068b482c79799843ff
 NAME=dsh-guard-test
 ROOT=/tmp/dsh-guard-test
-EXPECTED_VERSION=${EXPECTED_VERSION:-0.3.2}
+EXPECTED_VERSION=${EXPECTED_VERSION:-0.3.3}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 mkdir -p "$ROOT/out"
+
+# 钉住「宿主机上暂存的副本」哈希：容器里跑的那份必须与它逐字节一致
+EXPECTED_HASH=$(sha256sum "$ROOT/plugin/index.js" | awk "{print \$1}")
+[ -n "$EXPECTED_HASH" ] || { echo "无法计算暂存副本哈希"; exit 1; }
+echo "[staged] index.js=$EXPECTED_HASH"
 
 docker run -d --rm --name "$NAME" --network none -v "$ROOT:/test" --entrypoint sleep "$IMG" 3600 >/dev/null
 
@@ -22,7 +27,7 @@ docker exec "$NAME" bash -lc '
 ' || { echo "容器内布局失败"; docker rm -f "$NAME" >/dev/null 2>&1; exit 2; }
 
 echo "--- 静态事实检查 ---"
-docker exec -e EXPECTED_VERSION="$EXPECTED_VERSION" "$NAME" bash -lc '
+docker exec -e EXPECTED_VERSION="$EXPECTED_VERSION" -e EXPECTED_HASH="$EXPECTED_HASH" "$NAME" bash -lc '
   VERSION=$(node -p "require(\"/test/plugin/package.json\").version")
   MAIN=$(node -p "require(\"/test/plugin/package.json\").main")
   BUILD=$(node -p "require(\"/test/plugin/package.json\").scripts?.build ?? \"none\"")
@@ -33,6 +38,7 @@ docker exec -e EXPECTED_VERSION="$EXPECTED_VERSION" "$NAME" bash -lc '
   echo "[hash] index.js=$HASH"
   [ -n "$HASH" ] || { echo "哈希为空，检查脚本写错"; exit 3; }
   [ "$VERSION" = "$EXPECTED_VERSION" ] || { echo "版本不符：期望 $EXPECTED_VERSION 实际 $VERSION"; exit 4; }
+  [ "$HASH" = "$EXPECTED_HASH" ] || { echo "哈希不符：容器内 $HASH ≠ 暂存 $EXPECTED_HASH"; exit 7; }
   [ "$MAIN" = "index.js" ] || { echo "main 不是 index.js"; exit 5; }
   [ "$DISABLED" = "0" ] || { echo "补丁里出现 disabled 行，不再是加法插件"; exit 6; }
 '

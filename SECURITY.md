@@ -25,9 +25,10 @@ Known limits of the runtime layer, by construction:
   tool), and `os.kill` inside python/perl/node (no shell involved);
 - family B — the script is loaded but the shim is bypassed: `command kill`, `builtin kill`,
   `unset -f kill`, absolute paths (`/bin/kill`), and `pgrep | xargs kill`;
-- `pkill` patterns are regular expressions and `killall` matches exact names by default
-  (`-r` switches it to regex); both are refused only when the pattern can actually reach the
-  host or is malformed;
+- matching domain follows the command: `killall` matches process **names** (exact by default,
+  regex with `-r`); `pkill` matches **names** by default and the full command line only with
+  `-f`. Both are refused only when the pattern, applied that way, can actually reach the host,
+  or when it is malformed;
 - these describe what the **runtime layer** misses, not automatic end-to-end bypass: a literal
   host PID / process group / `$PPID` is still caught by the text layer. Only "variable-built
   target + family A" gets through both layers (`env -u BASH_ENV` was confirmed end-to-end on

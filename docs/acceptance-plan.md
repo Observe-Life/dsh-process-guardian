@@ -1,6 +1,6 @@
 # 验收测试方案（v2）
 
-> 适用对象：`dsh-process-guardian` 0.3.1（提交 `cbe836b`，生产 profile 以 `link:` 安装）
+> 适用对象：`dsh-process-guardian` 0.3.3（提交：见仓库 HEAD，生产 profile 以 `link:` 安装）
 > 执行人：独立验收子代理　执行方式：宿主机一次性容器 + 真实 DSH 运行时
 > 本方案取代 v1：v1 只测「能不能拦」，v2 补上「测这些用例本身有没有判别力」。
 
@@ -62,14 +62,18 @@
   `killall 'node|dsh'`（不带 `-r`，按精确名匹配，不命中）**必须放行**——这是运行时要按命令语义
   分支的判定点。
 - **信号写法**：`kill -s KILL` / `-n 9` / `-SIGTERM` 三种都拒绝。
+- **匹配域**：`killall local`、`pkill usr` 这类按名不命中宿主的清理必须放行；`killall -r node`、
+  `pkill -f usr` 必须拒绝；静态层与运行时层必须同口径（各给一条断言）。
+- **委托真实性**：被放行的 `pkill` 必须把原参数交给真正的 `pkill`（用桩记录 argv 验证）。
 - **P7 家族补齐**：前置 `BASH_ENV=/dev/null`、`bash -p`、`unset -f kill`、`pgrep|xargs`
-  （无 `pgrep`/`/bin/kill` 时记 SKIP 并注明环境原因）。
+  （无 `pgrep`/`/bin/kill` 时记 SKIP 并注明环境原因；`pgrep|xargs` 在本镜像只能由静态层覆盖，
+  运行时侧无法构造，方案接受这一局限）。
 
 ## 5. 生产侧只读核对（不在容器里）
 
 | 项 | 期望 | 怎么查（只读） |
 | --- | --- | --- |
-| 安装形态 | profile 依赖为 `link:/data/plugins/dsh-process-guardian`，版本 0.3.1 | 读 `/data/profiles/web/package.json` |
+| 安装形态 | profile 依赖为 `link:/data/plugins/dsh-process-guardian`，版本与仓库 HEAD 一致 | 读 `/data/profiles/web/package.json` |
 | 副本一致 | `node_modules/dsh-process-guardian` 指向源码目录，`index.js` 哈希一致 | `readlink -f` + `sha256sum` |
 | 守卫在位 | 宿主 HOME 下有 `kill-guard.<宿主PID>.sh`，内含正确 PID/PGID/命令行 | 读文件 |
 | 运行时生效 | 会话命令里 `type kill` → `kill is a function` | 在命令里跑 |

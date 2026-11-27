@@ -212,6 +212,20 @@ testLinux("能命中宿主的正则 pkill/killall -> 拒绝；命不中的正常
   assert.doesNotMatch(killallPlainMeta.stderr, /拒绝对/);
   const killallPlainHit = await runBash("killall node");
   assert.match(killallPlainHit.stderr, /拒绝对/);
+  // 匹配域跟着命令语义走：killall 只按进程名，不含宿主命令行里的子串
+  for (const name of ["local", "usr", "web", "3080"]) {
+    const allowed = await runBash(`killall ${name}`);
+    assert.doesNotMatch(allowed.stderr, /拒绝对/, `killall ${name} 不该被拒`);
+  }
+  const killallRegexNameMiss = await runBash("killall -r usr");
+  assert.doesNotMatch(killallRegexNameMiss.stderr, /拒绝对/, "killall -r usr 只按名匹配，不该拒");
+  const killallRegexNameHit = await runBash("killall -r nod.");
+  assert.match(killallRegexNameHit.stderr, /拒绝对/);
+  // pkill 默认按名匹配，只有 -f 才看完整命令行
+  const pkillNameMiss = await runBash("pkill usr");
+  assert.doesNotMatch(pkillNameMiss.stderr, /拒绝对/, "pkill usr 按名匹配不该被拒");
+  const pkillFullHit = await runBash("pkill -f usr");
+  assert.match(pkillFullHit.stderr, /拒绝对/, "pkill -f usr 命中宿主命令行，应拒绝");
   // 绝不可能命中宿主的正常清理模式不能被误拒（只断言没有守卫拒绝消息）
   const nextDev = await runBash(`pkill -f 'next dev'`);
   assert.doesNotMatch(nextDev.stderr, /拒绝对/);
