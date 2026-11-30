@@ -343,3 +343,278 @@ test("the real DSH ToolRuntime denies before the Bash body", async () => {
   assert.equal(allowed.isError, false);
   assert.equal(bodyCalls, 1);
 });
+
+// ── 防自杀式运维：族一（装包位置）/ 族三（程序本体）────────────────────────
+// 族二（大范围删除）本轮未实现，用例留待下一轮（见 README 边界声明）。
+// 族一判据：install 类子命令的【实际执行位置】必须落在有 package.json 的包项目里
+// （pnpm 认 pnpm-workspace.yaml）；「项目根在上层」的正常装包放行；位置解析不出
+// （变量构造的 cd）交给运行时层兜。
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pickPolicyConfig } from "../index.js";
+
+const opsRoot = mkdtempSync(join(tmpdir(), "pg-ops-"));
+const opsHome = join(opsRoot, "home");
+const projectDir = join(opsRoot, "proj");
+const nestedDir = join(projectDir, "src", "util");
+const bareDir = join(opsRoot, "bare");
+const workspaceDir = join(opsRoot, "ws");
+const programDir = join(opsRoot, "node_modules", "@deepseek-ai", "dsh");
+mkdirSync(nestedDir, { recursive: true });
+mkdirSync(bareDir, { recursive: true });
+mkdirSync(workspaceDir, { recursive: true });
+mkdirSync(join(programDir, "lib"), { recursive: true });
+writeFileSync(join(projectDir, "package.json"), JSON.stringify({ name: "proj" }));
+writeFileSync(join(workspaceDir, "pnpm-workspace.yaml"), "packages: []\n");
+writeFileSync(join(programDir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh" }));
+
+const programIdentity = createProcessIdentity({
+  ...identity,
+  argv: ["/usr/local/bin/node", join(programDir, "lib", "index.js"), "web", "--port", "3080"],
+});
+const opsPolicy = createProtectionPolicy({}, programIdentity, {
+  environment: { cwd: bareDir, home: opsHome },
+});
+
+function blockedWith(command, category, selectedPolicy = opsPolicy) {
+  const verdict = classifyCommand(command, selectedPolicy);
+  assert.equal(verdict.blocked, true, `应被拒: ${command}`);
+  assert.equal(verdict.category, category, command);
+}
+
+test("族一：不在包项目里的安装命令必须拒（含本次事故原形）", () => {
+  blockedWith("cd /data && npm i -D typescript", "install-outside-package-project");
+  blockedWith("cd /data; pnpm add lodash", "install-outside-package-project");
+  blockedWith(`cd ${bareDir} && npm install`, "install-outside-package-project");
+  blockedWith(`cd ${bareDir} && yarn add react`, "install-outside-package-project");
+  blockedWith(`cd ${projectDir} && npm i --prefix ${bareDir} foo`, "install-outside-package-project");
+  blockedWith("cd /usr/local/lib/node_modules && bun add x", "install-outside-package-project");
+  blockedWith(`cd ${projectDir} && cd .. && npm i`, "install-outside-package-project");
+});
+
+test("族一：合法项目目录里的装包必须放行（项目根在上层 / workspace / prefix 指回项目）", () => {
+  for (const command of [
+    `cd ${projectDir} && npm i -D typescript`,
+    `cd ${nestedDir} && npm install foo`,
+    `cd ${workspaceDir} && pnpm add foo`,
+    `cd ${bareDir} && npm i --prefix ${projectDir} foo`,
+    `pnpm -C ${projectDir} add foo`,
+    `cd ${projectDir} && npm prune`,
+    `cd ${projectDir} && npm ci`,
+  ]) assert.equal(classifyCommand(command, opsPolicy).blocked, false, command);
+});
+
+test("族一：只读与构建类包管理动作不受影响", () => {
+  for (const command of [
+    "npm view express version",
+    "npm ls --depth 0",
+    "npm --version",
+    "npm help install",
+    "cd /data && npm run build",
+    "cd /data && pnpm test",
+    "cd /data && npm config get registry",
+    "npm i --prefix $P x",
+    "D=/data; cd $D && npm i",
+    `cd ${bareDir} && npm --version`,
+  ]) assert.equal(classifyCommand(command, opsPolicy).blocked, false, command);
+});
+
+test("族一：改全局树的动作一律拒，与所在位置无关", () => {
+  blockedWith("npm i -g typescript", "global-package-operation");
+  blockedWith("npm install --global pnpm", "global-package-operation");
+  blockedWith(`cd ${projectDir} && npm i -g foo`, "global-package-operation");
+  blockedWith("pnpm add -g zx", "global-package-operation");
+  blockedWith("yarn global add serve", "global-package-operation");
+  blockedWith(`cd ${projectDir} && npm link`, "global-package-operation");
+  assert.equal(classifyCommand("npm ls -g", opsPolicy).blocked, false);
+});
+
+test("族三：自我升级（包管理器装 DSH 本体 / dsh upgrade）必须拒", () => {
+  blockedWith("npm i -g @deepseek-ai/dsh", "dsh-self-upgrade");
+  blockedWith("npm install @deepseek-ai/dsh@latest", "dsh-self-upgrade");
+  blockedWith(`cd ${projectDir} && pnpm add @deepseek-ai/dsh@0.3.0`, "dsh-self-upgrade");
+  blockedWith("dsh upgrade", "dsh-self-upgrade");
+  blockedWith("dsh self-update", "dsh-self-upgrade");
+});
+
+test("族三：写向 DSH 安装目录的动作必须拒", () => {
+  const writeCases = [
+    [`rm ${programDir}/lib/index.js`, "program-directory-write"],
+    [`rm -rf ${programDir}`, "program-directory-write"],
+    [`mv /tmp/patch.js ${programDir}/lib/index.js`, "program-directory-write"],
+    [`mv ${programDir}/lib/index.js /tmp/x.js`, "program-directory-write"],
+    [`cp evil.js ${programDir}/lib/`, "program-directory-write"],
+    [`echo pwned > ${programDir}/lib/index.js`, "program-directory-write"],
+    [`echo x >> ${programDir}/package.json`, "program-directory-write"],
+    [`printf z | tee ${programDir}/lib/foo.js`, "program-directory-write"],
+    [`truncate -s 0 ${programDir}/lib/index.js`, "program-directory-write"],
+    [`cd ${programDir} && echo x > lib/index.js`, "program-directory-write"],
+    [`cd ${programDir} && npm i foo`, "dsh-program-install"],
+  ];
+  for (const [command, category] of writeCases) blockedWith(command, category);
+});
+
+test("族三：读取程序目录与无关写照常放行", () => {
+  for (const command of [
+    `cat ${programDir}/package.json`,
+    `ls -la ${programDir}/lib`,
+    `cp ${programDir}/package.json ${opsRoot}/backup.json`,
+    "dsh plugin list",
+    "dsh --version",
+    "npm view @deepseek-ai/dsh",
+    `echo x > ${opsRoot}/notes.txt`,
+    `rm -rf ${opsRoot}/build-cache`,
+    "echo x > /tmp/some.log",
+  ]) assert.equal(classifyCommand(command, opsPolicy).blocked, false, command);
+});
+
+test("族一：执行位置来自 bash 的 workdir 参数时同样判定", () => {
+  const guard = createGuard(opsPolicy);
+  assert.match(guard({ name: "bash", arguments: { command: "npm i -D typescript", workdir: bareDir } }), /Blocked by dsh-process-guardian/);
+  assert.equal(guard({ name: "bash", arguments: { command: "npm i -D typescript", workdir: projectDir } }), undefined);
+  assert.equal(guard({ name: "bash", arguments: { command: "npm i -D typescript", workdir: nestedDir } }), undefined);
+  assert.equal(guard({ name: "bash", arguments: { command: "npm i -D typescript", workdir: `${projectDir}/src` } }), undefined);
+});
+
+test("新族拒绝给出可执行理由（族一指路径与 package.json，破坏性写指向部署流程）", () => {
+  const guard = createGuard(opsPolicy);
+  assert.match(guard({ name: "bash", arguments: { command: "cd /data && npm i x" } }), /package\.json/);
+  assert.match(guard({ name: "bash", arguments: { command: `cp x.js ${programDir}/lib/` } }), /Filesystem protection/);
+  assert.match(guard({ name: "bash", arguments: { command: `dsh upgrade` } }), /deployment/);
+});
+
+test("族配置：默认值与开关严格校验（旧配置无新键仍可用）", () => {
+  const legacy = createProtectionPolicy({}, identity);
+  assert.equal(legacy.config.packageInstallGuard, true);
+  assert.equal(legacy.config.programDirGuard, true);
+  // 用合成 argv（不含 dsh 启动路径），避免依赖测试机上的真实软链
+  const bareIdentity = createProcessIdentity({ ...identity, argv: ["/usr/local/bin/node", "/opt/whatever/app.js", "serve"] });
+  assert.deepEqual([...createProtectionPolicy({}, bareIdentity, { environment: { home: opsHome } }).programDirs], []);
+  assert.deepEqual([...createProtectionPolicy({}, programIdentity, { environment: { cwd: bareDir, home: opsHome } }).programDirs], [programDir]);
+
+  assert.throws(() => createProtectionPolicy({ packageInstallGuard: "yes" }, identity), /packageInstallGuard/);
+  assert.throws(() => createProtectionPolicy({ programDirGuard: 1 }, identity), /programDirGuard/);
+
+  const picked = pickPolicyConfig({
+    cwd: "/legacy-ignored",
+    runtimeGuard: false,
+    packageInstallGuard: false,
+    programDirGuard: true,
+  });
+  assert.deepEqual(Object.keys(picked).sort(), ["packageInstallGuard", "programDirGuard"]);
+});
+
+test("开关关闭时对应族退出，击杀族不受影响", () => {
+  const off = createProtectionPolicy({ packageInstallGuard: false, programDirGuard: false }, programIdentity, {
+    environment: { cwd: bareDir, home: opsHome },
+  });
+  assert.equal(classifyCommand(`cd ${bareDir} && npm i -D typescript`, off).blocked, false);
+  assert.equal(classifyCommand(`echo x > ${programDir}/lib/index.js`, off).blocked, false);
+  assert.equal(classifyCommand("dsh upgrade", off).blocked, false);
+  assert.equal(classifyCommand(`kill ${identity.pid}`, off).blocked, true, "击杀守卫不受这两个开关管");
+});
+
+test("apply 贯通 environment：静态守卫按注入的位置判定", () => {
+  let guard;
+  apply({
+    tools: { guard(value) { guard = value; return () => undefined; } },
+    systemPrompt: { section() {} },
+  }, { runtimeGuard: false }, { identity: programIdentity, environment: { cwd: bareDir, home: opsHome } });
+  assert.match(guard({ name: "bash", arguments: { command: "cd /data && npm i -D typescript" } }), /Blocked by dsh-process-guardian/);
+  assert.equal(guard({ name: "bash", arguments: { command: `cd ${projectDir} && npm i -D typescript` } }), undefined);
+});
+
+// ── 评审 R1 缺陷回归：程序目录发现、位置基准、开关贯通、递归、标记一致 ──────────
+// 这些用例对应 2026-12-01 独立评审的 BLOCK 与高危/中危项，逐条写明复现的缺陷形态。
+import { symlinkSync } from "node:fs";
+
+test("族三：生产启动形态（node /usr/local/bin/dsh web，软链）必须能发现安装目录", () => {
+  const realDir = join(opsRoot, "pkgroot", "@deepseek-ai", "dsh");
+  const binDir = join(opsRoot, "bin");
+  mkdirSync(join(realDir, "lib"), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  symlinkSync(realDir, join(binDir, "dsh"));
+  const prodIdentity = createProcessIdentity({
+    ...identity,
+    argv: ["/usr/local/bin/node", join(binDir, "dsh"), "web", "--port", "3080"],
+  });
+  const prodPolicy = createProtectionPolicy({}, prodIdentity, { environment: { cwd: bareDir, home: opsHome } });
+  assert.deepEqual([...prodPolicy.programDirs], [realDir], "argv 里是软链，必须解析后再认安装目录");
+  assert.match(
+    classifyCommand(`echo x > ${realDir}/lib/index.js`, prodPolicy).blocked ? "blocked" : "allowed",
+    /blocked/,
+    "发现安装目录后，写程序文件必须被拦",
+  );
+});
+
+test("族一：位置判不出一律放行，禁止拿宿主进程 cwd 冒充执行位置", () => {
+  const noCwd = createProtectionPolicy({}, identity, { environment: { home: opsHome } });
+  assert.equal(classifyCommand("npm i -D typescript", noCwd).blocked, false, "没有位置来源时必须放行");
+  const guard = createGuard(noCwd);
+  assert.equal(guard({ name: "bash", arguments: { command: "npm i foo" } }), undefined, "bash 未给 workdir 不能凭宿主 cwd 误杀");
+});
+
+test("族一：嵌套命令继承本次调用的位置", () => {
+  const guard = createGuard(opsPolicy);
+  assert.match(
+    guard({ name: "bash", arguments: { command: 'bash -c "npm i -D typescript"', workdir: bareDir } }),
+    /Blocked by dsh-process-guardian/,
+    "bash -c 里的装包要按同一次调用的位置判",
+  );
+  assert.equal(
+    guard({ name: "bash", arguments: { command: 'bash -c "npm i -D typescript"', workdir: projectDir } }),
+    undefined,
+    "位置是合法项目时嵌套里也放行",
+  );
+});
+
+test("族一：命令里出现子 shell 时静态层不猜位置（宁可不判，运行时层兜底）", () => {
+  // 段切分会丢掉括号边界，静态层无从判断 cd 是否发生在子 shell 内；
+  // 这里断言的是「不误判成项目内」，端到端的拦截由 guard-source 里的运行时用例守住。
+  const verdict = classifyCommand(`(cd ${projectDir}); npm i -D typescript`, opsPolicy);
+  assert.equal(verdict.blocked, false);
+  // 不含括号时照常按位置判
+  assert.equal(classifyCommand(`cd ${bareDir}; npm i -D typescript`, opsPolicy).blocked, true);
+  assert.equal(classifyCommand(`cd ${projectDir}; npm i -D typescript`, opsPolicy).blocked, false);
+});
+
+test("族三：目标是文件系统根时视为覆盖程序目录", () => {
+  assert.equal(classifyCommand("rm -rf /", opsPolicy).category, "program-directory-write");
+});
+
+test("族三：cp -t 指定的目标目录也算写目标", () => {
+  blockedWith(`cp ${opsRoot}/x.js -t ${programDir}/lib`, "program-directory-write");
+});
+
+test("发现不到安装目录时必须告警，不能静默装作保护已生效", () => {
+  const warnings = [];
+  const bareIdentity = createProcessIdentity({ ...identity, argv: ["/usr/local/bin/node", "/opt/whatever/app.js", "serve"] });
+  apply({
+    tools: { guard() { return () => undefined; } },
+    systemPrompt: { section() {} },
+    logger: { warn(value) { warnings.push(value); }, info() {} },
+  }, { runtimeGuard: false, programDirGuard: true }, { identity: bareIdentity, environment: { home: opsHome } });
+  assert.match(warnings.join("\n"), /没能从宿主 argv 解析出 DSH 安装目录/);
+});
+
+test("族一：workdir 是相对路径时不得凭空造出位置来误杀（R2 high 回归）", () => {
+  const loose = createProcessIdentity({ ...identity, argv: ["/usr/local/bin/node", "/opt/whatever/app.js"] });
+  const noBase = createProtectionPolicy({}, loose, { environment: { home: opsHome } });
+  assert.equal(createGuard(noBase)({ name: "bash", arguments: { command: "npm i foo", workdir: "sub/work" } }), undefined);
+  const withBase = createProtectionPolicy({}, loose, { environment: { cwd: bareDir, home: opsHome } });
+  assert.match(
+    createGuard(withBase)({ name: "bash", arguments: { command: "npm i foo", workdir: "sub/work" } }),
+    /Blocked by dsh-process-guardian/,
+    "基准已知时相对 workdir 要按拼接后的目录判",
+  );
+});
+
+test("族三：解析不到安装目录时，dsh 自升级仍然拒（R2 medium 回归）", () => {
+  const loose = createProcessIdentity({ ...identity, argv: ["/usr/local/bin/node", "/opt/whatever/app.js"] });
+  const noDirs = createProtectionPolicy({ programDirGuard: true }, loose, { environment: { cwd: bareDir, home: opsHome } });
+  assert.deepEqual([...noDirs.programDirs], []);
+  const verdict = classifyCommand("dsh upgrade", noDirs);
+  assert.equal(verdict.blocked, true);
+  assert.equal(verdict.category, "dsh-self-upgrade");
+});

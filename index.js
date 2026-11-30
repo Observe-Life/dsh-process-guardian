@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, realpathSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import z from "@deepseek-ai/schemastery";
@@ -11,6 +11,8 @@ export const inject = ["tools", "systemPrompt"];
 const DEFAULTS = Object.freeze({
   protectProcessGroup: true,
   protectTerminalSend: true,
+  packageInstallGuard: true,
+  programDirGuard: true,
   additionalProtectedPids: [],
   additionalProtectedPorts: [],
   additionalProcessNames: [],
@@ -67,6 +69,12 @@ function validateConfig(input) {
   if (typeof config.protectTerminalSend !== "boolean") {
     throw new Error(`${name}: protectTerminalSend must be a boolean`);
   }
+  if (typeof config.packageInstallGuard !== "boolean") {
+    throw new Error(`${name}: packageInstallGuard must be a boolean`);
+  }
+  if (typeof config.programDirGuard !== "boolean") {
+    throw new Error(`${name}: programDirGuard must be a boolean`);
+  }
   if (!Array.isArray(config.additionalProtectedPids)) {
     throw new Error(`${name}: additionalProtectedPids must be an array`);
   }
@@ -89,6 +97,8 @@ function validateConfig(input) {
   return Object.freeze({
     protectProcessGroup: config.protectProcessGroup,
     protectTerminalSend: config.protectTerminalSend,
+    packageInstallGuard: config.packageInstallGuard,
+    programDirGuard: config.programDirGuard,
     additionalProtectedPids: Object.freeze(additionalProtectedPids),
     additionalProtectedPorts: Object.freeze(additionalProtectedPorts),
     additionalProcessNames: Object.freeze(additionalProcessNames),
@@ -189,7 +199,7 @@ export function createProcessIdentity(overrides = {}) {
 }
 
 /** Combine runtime identity with user-configured extra protected targets. */
-export function createProtectionPolicy(configInput = {}, identityInput) {
+export function createProtectionPolicy(configInput = {}, identityInput, options = {}) {
   const config = validateConfig(configInput);
   const identity = identityInput ?? createProcessIdentity();
   const protectedPids = unique([
@@ -202,9 +212,13 @@ export function createProtectionPolicy(configInput = {}, identityInput) {
     : [];
   const protectedPorts = unique([...identity.ports, ...config.additionalProtectedPorts]);
   const processNames = unique([...identity.processNames, ...config.additionalProcessNames]);
+  const environment = createGuardEnvironment(options.environment);
+  const programDirs = Object.freeze(discoverProgramDirs(identity.argv ?? []));
   return Object.freeze({
     identity,
     config,
+    environment,
+    programDirs,
     protectedPids: Object.freeze(protectedPids),
     protectedPgids: Object.freeze(protectedPgids),
     protectedPorts: Object.freeze(protectedPorts),
@@ -1102,14 +1116,373 @@ function findExecTermination(tokens, index) {
   return false;
 }
 
+// ── 环境注入（位置判定的数据源）：真实进程默认取宿主 cwd/HOME 与 existsSync，测试可覆盖 ──
+function createGuardEnvironment(input) {
+  const source = isRecord(input) ? input : {};
+  const rawCwd = typeof source.cwd === "string" && source.cwd.length > 0 ? source.cwd : undefined;
+  const rawHome = typeof source.home === "string" && source.home.length > 0 ? source.home : homedir();
+  const exists = typeof source.exists === "function" ? source.exists : (target) => existsSync(target);
+  return Object.freeze({ cwd: rawCwd === undefined ? undefined : normalizeAbsolutePath(rawCwd), home: rawHome, exists });
+}
+
+// ── 防自杀式运维：族一（装包位置）/ 族三（程序本体）静态判定 ──────────────────
+//
+// 判据不是关键字黑名单，每条都能回答「为什么这个形态会毁掉宿主自己」：
+//
+// 族一：npm/pnpm/yarn/bun 的 install|add|ci|update|remove|uninstall|prune|link
+// 类子命令会重写「落点」的 node_modules。落点若不在任何包项目（自身与祖先目录
+// 都没有 package.json；pnpm 还认 pnpm-workspace.yaml），包管理器就会把落点处
+// 「无主」的整棵依赖树当多余文件清空——2026-11-27 事故正是在 /data（其下挂着
+// 全体插件共用的 node_modules 与 .pnpm-store）跑了 `cd /data && npm i`。
+// 位置按命令里显式的 cd/pushd/--prefix/--cwd/--dir/-C 依次跟踪；判不出（变量
+// 构造、无显式位置）一律放行，交给运行时层按真实 $PWD 判，绝不误杀。
+//
+// 族三：DSH 安装目录（从宿主 argv 自动发现，形如 …/node_modules/@deepseek-ai/dsh）
+// 是正在运行的程序本体。rm/mv/cp/tee/truncate 的目标、输出重定向落点、在该目录
+// 内装包、以及 `dsh upgrade` 与 `npm i -g @deepseek-ai/dsh` 这类自我升级，都会
+// 就地替换运行中程序的代码。插件无法判断调用者是否有部署权限，一律拒绝并说明请
+// 走部署流程；只读（cat/ls/cp 出来/npm view/dsh plugin list）放行。
+
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PACKAGE_MUTATING_SUBCOMMANDS = new Set([
+  "install", "i", "add", "ci", "update", "remove", "uninstall", "un", "rm", "prune", "link",
+]);
+const PACKAGE_LOCATION_OPTIONS = new Set(["--prefix", "--dir", "--cwd", "-C"]);
+const DSH_SELF_PACKAGE = /^@deepseek-ai\/dsh(?![\w-])/;
+const SELF_UPGRADE_SUBCOMMANDS = new Set(["upgrade", "self-update"]);
+// 写命令 → 哪些操作数是「写目标」：rm/tee/truncate 全部；mv 源和目的都会动；
+// cp/install 只有末尾目标会被写入（从程序目录 cp 出来是读取）。
+const WRITE_TARGET_MODES = new Map([
+  ["rm", "all"],
+  ["mv", "any"],
+  ["cp", "destination"],
+  ["install", "destination"],
+  ["tee", "all"],
+  ["truncate", "all"],
+]);
+const FILESYSTEM_CATEGORIES = new Set([
+  "install-outside-package-project",
+  "global-package-operation",
+  "program-directory-write",
+  "dsh-program-install",
+  "dsh-self-upgrade",
+]);
+
+function hasDynamicChars(value) {
+  return typeof value === "string" && /[$`*?\[\]{}]/.test(value);
+}
+
+/** 词法路径归一：只消化 . 与 ..，不碰文件系统。 */
+function normalizeAbsolutePath(value) {
+  const segments = [];
+  for (const part of value.replaceAll("\\", "/").split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(part);
+  }
+  return `/${segments.join("/")}`;
+}
+
+function resolveTargetPath(target, state, environment) {
+  if (typeof target !== "string" || target.length === 0 || hasDynamicChars(target)) return undefined;
+  let raw = target;
+  if (raw === "~") {
+    raw = environment.home;
+  } else if (raw.startsWith("~/")) {
+    if (!environment.home) return undefined;
+    raw = `${environment.home}/${raw.slice(2)}`;
+  } else if (!raw.startsWith("/")) {
+    if (!state.known) return undefined;
+    raw = `${state.cwd}/${raw}`;
+  }
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  // 通配：截到通配符前最后一个目录段——rm programDir/*.js 的爆炸半径就是 programDir
+  const glob = /[*?[\]]/.exec(raw);
+  if (glob && glob.index > 0) {
+    const cut = raw.lastIndexOf("/", glob.index);
+    raw = cut > 0 ? raw.slice(0, cut) : raw.slice(0, 1);
+  }
+  return normalizeAbsolutePath(raw);
+}
+
+function pathContains(outer, inner) {
+  if (outer === inner) return true;
+  if (outer === "/") return inner.startsWith("/"); // 根目录包含一切，别把 "/" 拼成 "//"
+  return inner.startsWith(`${outer}/`);
+}
+
+function pathOverlaps(a, b) {
+  return pathContains(a, b) || pathContains(b, a);
+}
+
+function programDirFrom(candidate) {
+  if (typeof candidate !== "string" || candidate.length === 0) return undefined;
+  const normalized = candidate.replaceAll("\\", "/");
+  const at = normalized.indexOf("@deepseek-ai/dsh");
+  if (at <= 0) return undefined;
+  const end = at + "@deepseek-ai/dsh".length;
+  if (normalized[end] !== undefined && normalized[end] !== "/") return undefined;
+  return normalizeAbsolutePath(normalized.slice(0, end));
+}
+
+/**
+ * 安装目录从宿主 argv 发现。生产启动形态常是软链（`node /usr/local/bin/dsh web`），
+ * 只匹配字面量会一项都发现不了 → 程序本体保护静默失效，因此原始值与 realpath 结果都要试。
+ */
+function discoverProgramDirs(argv) {
+  const dirs = [];
+  for (const entry of Array.isArray(argv) ? argv : []) {
+    if (typeof entry !== "string") continue;
+    const candidates = [entry];
+    try {
+      const resolved = realpathSync(entry);
+      if (typeof resolved === "string") candidates.push(resolved);
+    } catch {
+      // 路径不存在或无权解析时，沿用原始值
+    }
+    for (const candidate of candidates) {
+      const dir = programDirFrom(candidate);
+      if (dir !== undefined && !dirs.includes(dir)) dirs.push(dir);
+    }
+  }
+  return dirs;
+}
+
+function startLocation(policy, runCtx) {
+  const environment = policy.environment;
+  const given = typeof runCtx.cwd === "string" ? runCtx.cwd : undefined;
+  const base = typeof environment.cwd === "string" && environment.cwd.length > 0 ? environment.cwd : undefined;
+  // 只认绝对路径：相对 workdir 要有已知基准才拼，否则判为「不知道」，交给运行时层，绝不凭空造路径
+  if (given !== undefined && given.startsWith("/")) return { cwd: given, known: true };
+  if (base === undefined) return { cwd: undefined, known: false };
+  if (given !== undefined && given.length > 0) return { cwd: `${base}/${given}`, known: true };
+  return { cwd: base, known: true };
+}
+
+function advanceLocation(state, tokens, index, policy) {
+  const rest = [];
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor];
+    if (!isRedirection(token)) rest.push(token);
+  }
+  const invalidate = () => {
+    state.cwd = undefined;
+    state.known = false;
+  };
+  if (rest.includes("-")) return invalidate(); // cd -：OLDPWD 记不住
+  const operand = rest.find((token) => token !== "-" && !token.startsWith("-"));
+  if (operand === undefined) return invalidate(); // 裸 cd / 只带选项：去向不定
+  const next = resolveTargetPath(operand, state, policy.environment);
+  if (next === undefined) return invalidate();
+  state.cwd = next;
+  state.known = true;
+}
+
+/** 从 dir 向上找包项目根；pnpm 额外认 pnpm-workspace.yaml。 */
+function findPackageProjectRoot(startDir, packageManager, environment) {
+  let dir = startDir;
+  for (;;) {
+    if (environment.exists(join(dir, "package.json"))) return dir;
+    if (packageManager === "pnpm" && environment.exists(join(dir, "pnpm-workspace.yaml"))) return dir;
+    if (dir === "/") return undefined;
+    dir = dir.slice(0, dir.lastIndexOf("/")) || "/";
+  }
+}
+
+function parsePackageInvocation(tokens, index, policy, state) {
+  let sub = "";
+  let global = false;
+  let locationRequested = false;
+  let location;
+  const operands = [];
+  let afterSeparator = false;
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor];
+    if (isRedirection(token)) continue;
+    if (!afterSeparator && token === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && token.length > 1 && token.startsWith("-") && token !== "-") {
+      if (token === "-g" || token === "--global") global = true;
+      const equals = token.indexOf("=");
+      const name = equals > 0 ? token.slice(0, equals) : token;
+      if (PACKAGE_LOCATION_OPTIONS.has(name)) {
+        locationRequested = true;
+        if (equals > 0) {
+          location = resolveTargetPath(token.slice(equals + 1), state, policy.environment);
+        } else if (cursor + 1 < tokens.length) {
+          cursor += 1;
+          location = resolveTargetPath(tokens[cursor], state, policy.environment);
+        }
+      }
+      continue;
+    }
+    if (!afterSeparator && sub === "" && token === "global") {
+      global = true; // yarn global add …
+      continue;
+    }
+    if (!afterSeparator && sub === "") {
+      sub = token;
+      continue;
+    }
+    operands.push(token);
+  }
+  return { sub, global, locationRequested, location, operands };
+}
+
+function analyzePackageInstall(tokens, index, policy, state) {
+  const parsed = parsePackageInvocation(tokens, index, policy, state);
+  const mutating = PACKAGE_MUTATING_SUBCOMMANDS.has(parsed.sub)
+    || (parsed.global && parsed.operands.some((operand) => PACKAGE_MUTATING_SUBCOMMANDS.has(operand)));
+  if (!mutating) return ALLOW;
+  if (policy.config.programDirGuard && parsed.operands.some((operand) => DSH_SELF_PACKAGE.test(operand))) {
+    return block("dsh-self-upgrade",
+      "this command installs or updates @deepseek-ai/dsh itself — replacing the program that is running this session from inside it; upgrades must go through the deployment flow (reinstall the package / rebuild the image as the operator does)");
+  }
+  if (parsed.global || parsed.sub === "link") {
+    return block("global-package-operation",
+      "a package install with -g/--global (or link) writes the shared global package tree — exactly where the running DSH program's own dependencies live; install into the project directory instead");
+  }
+  let dir;
+  if (parsed.locationRequested) {
+    if (parsed.location === undefined) return ALLOW; // --prefix 指向变量拼出的路径：运行时层判
+    dir = parsed.location;
+  } else if (state.known) {
+    dir = state.cwd;
+  }
+  if (dir === undefined) return ALLOW;
+  const packageRoot = findPackageProjectRoot(dir, commandBasename(tokens[index]), policy.environment);
+  if (packageRoot === undefined) {
+    return block("install-outside-package-project",
+      `the package manager runs in ${dir}, and neither it nor any parent holds a package.json (pnpm also accepts pnpm-workspace.yaml); a package manager run here prunes the dependency tree below as stray files. cd into the project directory that owns a package.json first`);
+  }
+  if (policy.config.programDirGuard && policy.programDirs.some((programDir) => pathOverlaps(programDir, dir))) {
+    return block("dsh-program-install",
+      `the package manager runs in ${dir}, which is the running DSH installation tree (or sits inside/around it); program dependencies are owned by the deployment flow and are never patched in place from a session`);
+  }
+  return ALLOW;
+}
+
+function redirectTargetOf(token, nextToken) {
+  if (token.startsWith("<")) return undefined; // 输入重定向是读
+  if (/^\d*>&/.test(token)) return undefined; // 2>&1 之类的句柄复制不落盘
+  const match = /^(\d*)(>>?)(.*)$/.exec(token);
+  if (!match) return undefined;
+  if (match[3] !== "") return match[3];
+  return nextToken;
+}
+
+function analyzeSelfUpgrade(tokens, index, policy) {
+  const operands = [];
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor];
+    if (isRedirection(token)) continue;
+    if (token.length > 1 && token.startsWith("-") && token !== "-") continue;
+    operands.push(token);
+  }
+  if (operands.length > 0 && SELF_UPGRADE_SUBCOMMANDS.has(operands[0].toLowerCase())) {
+    return block("dsh-self-upgrade",
+      "dsh upgrade would replace the running program from inside its own session; upgrades must go through the deployment flow (the operator reinstalls and restarts)");
+  }
+  return ALLOW;
+}
+
+/** 输出重定向落点：与可执行文件无关，每个段都要扫一次。 */
+function analyzeRedirects(tokens, policy, state) {
+  for (let cursor = 0; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor];
+    if (!isRedirection(token)) continue;
+    const target = redirectTargetOf(token, tokens[cursor + 1]);
+    if (target === undefined) continue;
+    if (touchesProgramPath(target, state, policy)) {
+      return block("program-directory-write",
+        `output redirection would overwrite a file inside the running DSH installation (target ${target}) — program files are owned by the deployment flow`);
+    }
+  }
+  return ALLOW;
+}
+
+function analyzeProgramWrites(tokens, index, policy, state) {
+  if (policy.programDirs.length === 0) return ALLOW;
+  const executable = commandBasename(tokens[index]);
+  const mode = WRITE_TARGET_MODES.get(executable);
+  if (mode === undefined) return ALLOW;
+  const operands = [];
+  let afterSeparator = false;
+  let targetRequested = false;
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor];
+    if (isRedirection(token)) continue;
+    if (!afterSeparator && token === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && token.length > 1 && token.startsWith("-") && token !== "-") {
+      // cp/install 的 -t DIR 与 --target-directory=DIR 显式给出写入目标
+      if (token === "-t") { targetRequested = true; }
+      else if (token.startsWith("--target-directory=")) {
+        if (touchesProgramPath(token.slice("--target-directory=".length), state, policy)) {
+          return block("program-directory-write",
+            `${executable} would write into the running DSH installation (target directory ${token})`);
+        }
+      }
+      continue;
+    }
+    if (targetRequested) {
+      targetRequested = false;
+      if (touchesProgramPath(token, state, policy)) {
+        return block("program-directory-write",
+          `${executable} would write into the running DSH installation (target directory ${token})`);
+      }
+      continue;
+    }
+    operands.push(token);
+  }
+  const writeTargets = mode === "destination" ? operands.slice(-1) : operands;
+  for (const operand of writeTargets) {
+    if (touchesProgramPath(operand, state, policy)) {
+      return block("program-directory-write",
+        `${executable} would modify files inside the running DSH installation (target ${operand}) — program files are owned by the deployment flow, never patched from a session`);
+    }
+  }
+  return ALLOW;
+}
+
+function touchesProgramPath(target, state, policy) {
+  const resolved = resolveTargetPath(target, state, policy.environment);
+  if (resolved === undefined) return false;
+  return policy.programDirs.some((programDir) => pathOverlaps(programDir, resolved));
+}
+
+function analyzeFilesystemSafety(tokens, index, policy, location) {
+  const executable = commandBasename(tokens[index]);
+  if (PACKAGE_MANAGERS.has(executable) && policy.config.packageInstallGuard) {
+    const verdict = analyzePackageInstall(tokens, index, policy, location);
+    if (verdict.blocked) return verdict;
+  }
+  if (!policy.config.programDirGuard) return ALLOW;
+  // 自升级与「能否解析出安装目录」无关：解析不到也要拦，否则换个启动形态就无声失守
+  if (executable === "dsh") return analyzeSelfUpgrade(tokens, index, policy);
+  if (policy.programDirs.length === 0) return ALLOW;
+  const redirectVerdict = analyzeRedirects(tokens, policy, location);
+  if (redirectVerdict.blocked) return redirectVerdict;
+  return analyzeProgramWrites(tokens, index, policy, location);
+}
+
 /**
  * Classify one shell command. This is a guardrail for model mistakes, not a
  * syscall sandbox; see the README for opaque-script and fragmented-input limits.
  */
-export function classifyCommand(command, policy, depth = 0) {
+export function classifyCommand(command, policy, depth = 0, runContext = {}) {
   if (typeof command !== "string" || command.trim().length === 0) return ALLOW;
   const payloads = heredocPayloads(command);
   const activeCommand = stripInertShellText(command);
+  const location = startLocation(policy, runContext);
+  const hasSubshell = activeCommand.includes("(");
   if (depth > 8) {
     const boundedText = `${activeCommand}\n${payloads.map((payload) => payload.lines.join("\n")).join("\n")}`;
     return /\b(?:kill|killall|pkill|spps|stop-process|taskkill)\b/i.test(boundedText)
@@ -1120,7 +1493,7 @@ export function classifyCommand(command, policy, depth = 0) {
   for (const payload of payloads) {
     const body = payload.lines.join("\n");
     if (payload.consumer === "shell") {
-      const verdict = classifyCommand(body, policy, depth + 1);
+      const verdict = classifyCommand(body, policy, depth + 1, runContext);
       if (verdict.blocked) return verdict;
       continue;
     }
@@ -1131,26 +1504,36 @@ export function classifyCommand(command, policy, depth = 0) {
     }
     if (!payload.quoted) {
       for (const substitution of activeCommandSubstitutions(body)) {
-        const verdict = classifyCommand(substitution, policy, depth + 1);
+        const verdict = classifyCommand(substitution, policy, depth + 1, runContext);
         if (verdict.blocked) return verdict;
       }
     }
   }
 
   for (const substitution of activeCommandSubstitutions(activeCommand)) {
-    const verdict = classifyCommand(substitution, policy, depth + 1);
+    const verdict = classifyCommand(substitution, policy, depth + 1, runContext);
     if (verdict.blocked) return verdict;
   }
   for (const segment of splitShellSegments(activeCommand)) {
     const tokens = shellWords(segment);
     const splitString = envSplitCommand(tokens);
     if (splitString !== undefined) {
-      const verdict = classifyCommand(splitString, policy, depth + 1);
+      const verdict = classifyCommand(splitString, policy, depth + 1, runContext);
       if (verdict.blocked) return verdict;
     }
     const index = commandIndex(tokens);
     if (index >= tokens.length) continue;
     const executable = commandBasename(tokens[index]);
+
+    if (executable === "cd" || executable === "pushd") {
+      // 段切分会丢掉子 shell 的括号边界：命令里出现括号就不再猜位置，
+      // 交给运行时层按展开后的真实 $PWD 判（静态层宁可不判，也不误杀）
+      if (hasSubshell) { location.cwd = undefined; location.known = false; }
+      else advanceLocation(location, tokens, index, policy);
+      continue;
+    }
+    const filesystemVerdict = analyzeFilesystemSafety(tokens, index, policy, location);
+    if (filesystemVerdict.blocked) return filesystemVerdict;
 
     const portKillerVerdict = analyzePortKiller(tokens, index, policy);
     if (portKillerVerdict.blocked) return portKillerVerdict;
@@ -1200,7 +1583,7 @@ export function classifyCommand(command, policy, depth = 0) {
 
     const nested = nestedCommand(tokens, index);
     if (nested !== undefined) {
-      const verdict = classifyCommand(nested, policy, depth + 1);
+      const verdict = classifyCommand(nested, policy, depth + 1, runContext);
       if (verdict.blocked) return verdict;
     }
   }
@@ -1220,6 +1603,11 @@ function commandFromExecution(execution, config) {
 }
 
 function denialMessage(verdict, policy) {
+  if (FILESYSTEM_CATEGORIES.has(verdict.category)) {
+    return `Blocked by ${name}: ${verdict.detail}. `
+      + "Filesystem protection: the running program tree and the shared dependency roots are control-plane state. "
+      + `Program files and dependencies are owned by the deployment flow; install packages only inside a directory whose own or an ancestor package.json marks a package project.`;
+  }
   return `Blocked by ${name}: ${verdict.detail}. `
     + `The DSH host (PID ${policy.identity.pid}) is control-plane state; stopping, suspending, or signaling it can terminate this task and sibling tasks. `
     + "Changing files may come from another active root task in the same workspace. Inspect concurrent work or ask the user; do not retry through another kill primitive.";
@@ -1230,7 +1618,9 @@ export function createGuard(policy) {
   return (execution) => {
     const command = commandFromExecution(execution, policy.config);
     if (command === undefined) return undefined;
-    const verdict = classifyCommand(command, policy);
+    const args = isRecord(execution.arguments) ? execution.arguments : {};
+    const runContext = typeof args.workdir === "string" && args.workdir.length > 0 ? { cwd: args.workdir } : {};
+    const verdict = classifyCommand(command, policy, 0, runContext);
     return verdict.blocked ? denialMessage(verdict, policy) : undefined;
   };
 }
@@ -1251,8 +1641,11 @@ export function pickPolicyConfig(rawConfig) {
  */
 export function apply(ctx, rawConfig = {}, internals = {}) {
   const identity = internals.identity ?? createProcessIdentity();
-  const policy = createProtectionPolicy(pickPolicyConfig(rawConfig), identity);
+  const policy = createProtectionPolicy(pickPolicyConfig(rawConfig), identity, { environment: internals.environment });
   ctx.tools.guard(createGuard(policy));
+  if (policy.config.programDirGuard && policy.programDirs.length === 0) {
+    ctx.logger?.warn?.(`${name}: 没能从宿主 argv 解析出 DSH 安装目录，程序本体保护未启用（族一与击杀保护不受影响）`);
+  }
   // Desktop uses an OS-assigned listener port, which is absent from argv.
   // Keep this optional so the base guard also works in non-Web profiles.
   if (typeof ctx.inject === "function") ctx.inject(["tools", "webServer"], (webCtx) => {
@@ -1278,6 +1671,8 @@ export const Config = z.object({
   additionalProtectedPorts: z.array(z.number().step(1).min(1).max(65_535)).default([]),
   additionalProcessNames: z.array(z.string().min(1)).default([]),
   runtimeGuard: z.boolean().default(true),
+  packageInstallGuard: z.boolean().default(true),
+  programDirGuard: z.boolean().default(true),
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1319,7 +1714,133 @@ export function guardScriptPath(pid, home = homedir()) {
  * 生成守卫脚本。只依赖 bash 与 /proc（容器里常没有 ps），每条非交互命令、
  * 每层嵌套 shell 都会重新 source 一遍。
  */
-export function guardScriptSource(identity) {
+/**
+ * 族一／族三的运行时垫片。两个开关必须是真开关：关掉就不渲染对应函数，
+ * 否则会出现「静态层已放行、命令却被执行层打死」的假开关。
+ */
+function pgShimSource(options = {}) {
+  const installOn = options.packageInstallGuard !== false;
+  const programOn = options.programDirGuard !== false;
+  if (!installOn && !programOn) return "";
+  const lines = [];
+  lines.push("# 族一／族三：装包位置与程序本体保护。参数已展开，判的是真实 $PWD 与真实目标路径。");
+  lines.push("__pg_refuse_fs() {");
+  lines.push("  printf 'process-guardian: 拒绝危险操作（%s）— 会改写正在运行的 DSH 程序本体或无项目清单处的依赖树；装包请进入有 package.json 的目录，程序与依赖变更请走部署流程\\n' \"$*\" >&2; return 1;");
+  lines.push("}");
+  lines.push("__pg_abs() {");
+  lines.push("  local p=\"$1\"");
+  lines.push("  case \"$p\" in");
+  lines.push("    \"~\") p=\"$HOME\" ;;");
+  lines.push("    \"~/\"*) p=\"$HOME/${p#~/}\" ;;");
+  lines.push("    /*) : ;;");
+  lines.push("    *) p=\"$PWD/$p\" ;;");
+  lines.push("  esac");
+  lines.push("  local seg out=\"\" oldIFS=\"$IFS\"");
+  lines.push("  IFS=\"/\"");
+  lines.push("  for seg in $p; do");
+  lines.push("    case \"$seg\" in");
+  lines.push("      \"\"|\".\") : ;;");
+  lines.push("      \"..\") out=\"${out%/*}\" ;;");
+  lines.push("      *) out=\"$out/$seg\" ;;");
+  lines.push("    esac");
+  lines.push("  done");
+  lines.push("  IFS=\"$oldIFS\"");
+  lines.push("  [ -n \"$out\" ] && printf '%s' \"$out\" || printf '/'");
+  lines.push("}");
+  lines.push("__pg_in_program() {");
+  lines.push("  local d=\"$1\" pd");
+  lines.push("  [ -n \"$d\" ] || return 1");
+  lines.push("  for pd in \"${__pg_program_dirs[@]}\"; do");
+  lines.push("    case \"$d\" in \"$pd\"|\"$pd\"/*) return 0 ;; esac");
+  lines.push("    case \"$pd\" in \"$d\"|\"$d\"/*) return 0 ;; esac");
+  lines.push("  done");
+  lines.push("  return 1");
+  lines.push("}");
+  lines.push("__pg_hit() { __pg_in_program \"$(__pg_abs \"$1\")\"; }");
+  lines.push("__pg_pkg_root() {");
+  lines.push("  local d=\"$1\" tool=\"$2\" n=0");
+  lines.push("  while [ -n \"$d\" ] && [ \"$n\" -lt 64 ]; do");
+  lines.push("    [ -f \"$d/package.json\" ] && return 0");
+  lines.push("    [ \"$tool\" = \"pnpm\" ] && [ -f \"$d/pnpm-workspace.yaml\" ] && return 0");
+  lines.push("    [ \"$d\" = \"/\" ] && break");
+  lines.push("    d=$(__pg_abs \"$d/..\"); n=$((n + 1))");
+  lines.push("  done");
+  lines.push("  return 1");
+  lines.push("}");
+  if (installOn) {
+    lines.push("__pg_pm() {");
+    lines.push("  local tool=\"$1\"; shift");
+    lines.push("  local -a orig=(\"$@\") args=()");
+    lines.push("  local sub=\"\" g=0 loc=\"\" pending=0 t");
+    lines.push("  for t in \"$@\"; do");
+    lines.push("    if [ \"$pending\" = 1 ]; then loc=\"$t\"; pending=0; continue; fi");
+    lines.push("    case \"$t\" in");
+    lines.push("      -g|--global) g=1 ;;");
+    lines.push("      --prefix=*|--dir=*|--cwd=*) loc=\"${t#*=}\" ;;");
+    lines.push("      -C|--prefix|--dir|--cwd) pending=1 ;;");
+    lines.push("      global) [ -z \"$sub\" ] && g=1 ;;");
+    lines.push("      -*) : ;;");
+    lines.push("      *) if [ -z \"$sub\" ]; then sub=\"$t\"; else args+=(\"$t\"); fi ;;");
+    lines.push("    esac");
+    lines.push("  done");
+    lines.push("  case \"$sub\" in");
+    lines.push("    install|i|add|ci|update|remove|uninstall|un|rm|prune|link) : ;;");
+    lines.push("    *) command \"$tool\" \"${orig[@]}\"; return \\$? ;;");
+    lines.push("  esac");
+    lines.push("  for t in \"${args[@]}\"; do");
+    lines.push("    case \"$t\" in @deepseek-ai/dsh|@deepseek-ai/dsh@*|@deepseek-ai/dsh/*) __pg_refuse_fs \"$tool $sub 会替换正在运行的 DSH 本体\"; return 1 ;; esac");
+    lines.push("  done");
+    lines.push("  if [ \"$g\" = 1 ] || [ \"$sub\" = \"link\" ]; then __pg_refuse_fs \"$tool $sub 写的是共享全局包树\"; return 1; fi");
+    lines.push("  local dir=\"$PWD\"");
+    lines.push("  [ -n \"$loc\" ] && dir=$(__pg_abs \"$loc\")");
+    lines.push("  if __pg_in_program \"$dir\"; then __pg_refuse_fs \"在 DSH 安装目录内装包（$dir）\"; return 1; fi");
+    lines.push("  if ! __pg_pkg_root \"$dir\" \"$tool\"; then __pg_refuse_fs \"$dir 及其上层没有 package.json，包管理器会把这里的依赖树当无主文件清空\"; return 1; fi");
+    lines.push("  command \"$tool\" \"${orig[@]}\"");
+    lines.push("}");
+    lines.push("npm() { __pg_pm npm \"$@\"; }");
+    lines.push("pnpm() { __pg_pm pnpm \"$@\"; }");
+    lines.push("yarn() { __pg_pm yarn \"$@\"; }");
+    lines.push("bun() { __pg_pm bun \"$@\"; }");
+  }
+  lines.push("__pg_program_dirs=(" + (programOn ? (options.programDirs ?? []).map((path) => shq(path)).join(" ") : "") + ")");
+  if (programOn) {
+    lines.push("__pg_any() {");
+    lines.push("  local cmd=\"$1\"; shift");
+    lines.push("  local t");
+    lines.push("  for t in \"$@\"; do");
+    lines.push("    case \"$t\" in -*) continue ;; esac");
+    lines.push("    if __pg_hit \"$t\"; then __pg_refuse_fs \"$cmd 会写到 DSH 安装目录（$t）\"; return 1; fi");
+    lines.push("  done");
+    lines.push("  command \"$cmd\" \"$@\"");
+    lines.push("}");
+    lines.push("__pg_last() {");
+    lines.push("  local cmd=\"$1\"; shift");
+    lines.push("  local t last=\"\"");
+    lines.push("  for t in \"$@\"; do");
+    lines.push("    case \"$t\" in -*) continue ;; esac");
+    lines.push("    last=\"$t\"");
+    lines.push("  done");
+    lines.push("  if [ -n \"$last\" ] && __pg_hit \"$last\"; then __pg_refuse_fs \"$cmd 会写到 DSH 安装目录（$last）\"; return 1; fi");
+    lines.push("  command \"$cmd\" \"$@\"");
+    lines.push("}");
+    lines.push("rm() { __pg_any rm \"$@\"; }");
+    lines.push("mv() { __pg_any mv \"$@\"; }");
+    lines.push("cp() { __pg_last cp \"$@\"; }");
+    lines.push("tee() { __pg_any tee \"$@\"; }");
+    lines.push("truncate() { __pg_any truncate \"$@\"; }");
+    lines.push("install() { __pg_last install \"$@\"; }");
+    lines.push("dsh() {");
+    lines.push("  case \"$1\" in");
+    lines.push("    upgrade|self-update) __pg_refuse_fs \"dsh $1 会从运行中的会话里替换程序本体\"; return 1 ;;");
+    lines.push("  esac");
+    lines.push("  command dsh \"$@\"");
+    lines.push("}");
+  }
+  return lines.join("\n");
+}
+
+
+export function guardScriptSource(identity, options = {}) {
   const pid = String(identity.pid);
   const pgid = identity.pgid === undefined ? "" : String(identity.pgid);
   // 进程名只保留 basename：killall/pkill 匹配的是 comm，不是可执行文件全路径；
@@ -1468,6 +1989,7 @@ killall() {
   done
   command killall "$@"
 }
+${pgShimSource(options)}
 `;
 }
 
@@ -1476,12 +1998,12 @@ killall() {
  * @param identity - 受保护的宿主身份
  * @param home - 覆盖 HOME（测试用）
  */
-export function writeGuardScript(identity, home = homedir()) {
+export function writeGuardScript(identity, home = homedir(), options = {}) {
   const path = guardScriptPath(identity.pid, home);
   const dir = join(home, ".dsh", GUARD_DIR_NAME);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, guardScriptSource(identity), { mode: 0o600 });
+  writeFileSync(tmp, guardScriptSource(identity, options), { mode: 0o600 });
   chmodSync(tmp, 0o600);
   renameSync(tmp, path);
   cleanStaleGuardScripts(dir, path);
@@ -1531,7 +2053,11 @@ function installRuntimeGuard(ctx, policy) {
   }
   let scriptPath;
   try {
-    scriptPath = writeGuardScript(policy.identity);
+    scriptPath = writeGuardScript(policy.identity, homedir(), {
+      programDirs: [...policy.programDirs],
+      packageInstallGuard: policy.config.packageInstallGuard,
+      programDirGuard: policy.config.programDirGuard,
+    });
   } catch (error) {
     ctx.logger?.warn?.(`${name}: 运行时守卫脚本写入失败，仅保留静态拦截：${error?.message ?? error}`);
     return undefined;

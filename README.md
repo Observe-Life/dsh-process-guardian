@@ -1,6 +1,6 @@
 # DSH Process Guardian
 
-> **Fork 说明（Observe-Life，2026-11，v0.3）**：本 fork 在上游静态守卫之外新增**运行时拦截层**，
+> **Fork 说明（Observe-Life，2026-11，v0.4）**：本 fork 在上游静态守卫之外新增**运行时拦截层**，
 > 且**不改任何官方行、不替换命令执行器**——插件是纯加法：
 >
 > 1. 静态层照旧：`ctx.tools.guard()` 在命令文本执行前拦住能直接看出的形态；
@@ -123,12 +123,37 @@ Restart Web once after installation so the guard is active before new tasks. Rem
 | `additionalProtectedPids` | `[]` | Extra fixed PIDs to protect for the lifetime of this DSH process. |
 | `additionalProtectedPorts` | `[]` | Extra ports to protect in dynamic `lsof`/`xargs kill` selectors. |
 | `additionalProcessNames` | `[]` | Extra executable or selector names treated as protected. |
+| `packageInstallGuard` | `true` | Family 1: refuse package-manager writes outside a package project, plus any global install or `link`. |
+| `programDirGuard` | `true` | Family 3: refuse writes into the DSH installation tree, installs inside it, and self-upgrades. |
 
 The Host PID, Desktop parent PID, and active WebServer port are discovered automatically. Do not hard-code them in normal configuration.
 
 ## Scope and limits
 
 This plugin fixes the direct self-termination path. It does not serialize unrelated root tasks or decide which task owns a shared workspace. Avoid running opposing goals against the same checkout; use separate worktrees or stop one task first.
+
+The v0.4 families must be read per layer:
+
+- **Static layer** (command text): catches literal paths, and it is the only layer that can see an output
+  redirection target. It deliberately lets anything built from variables pass, and it stops tracking `cd`
+  entirely as soon as the command contains a subshell or a command substitution (`(`, `$(`) — segment splitting
+  discards the parenthesis boundaries, and guessing there would misfire.
+- **Runtime layer** (`BASH_ENV` shell functions, values already expanded): covers `npm`/`pnpm`/`yarn`/`bun`,
+  `rm`/`mv`/`cp`/`tee`/`truncate`/`install` and `dsh upgrade`. It cannot see output redirections at all, because
+  the shell consumes them before the function runs, and it inherits the known holes of that mechanism: other
+  shells (sh/dash), a wiped `BASH_ENV`, explicit `command npm`, absolute-path calls, and writes made directly
+  from an interpreter.
+- **Invisible to both layers**: a redirection target assembled from a variable (`F=<program file>; echo x > $F`),
+  and symlinked spellings — the installation directory is discovered after `realpath`, but write targets are
+  compared lexically, so a different path to the same file may not be recognised.
+
+The terminal tool is covered by the static layer only: it has no `workdir` argument and interactive shells do not
+read `BASH_ENV`, so a bare `npm i` typed into a terminal is judged solely when the command text states the
+location.
+
+The installation directory is discovered from the host argv both literally and after `realpath` (production
+launches as `node /usr/local/bin/dsh web`); when nothing is found the plugin logs a warning at startup instead of
+pretending the protection is active. Blocking deliberate evasion needs OS-level isolation, which is out of scope.
 
 Static command inspection is not syscall isolation. Opaque scripts, package scripts, encoded commands, native binaries, or commands assembled across multiple terminal writes can hide a signal from the classifier. See [SECURITY.md](SECURITY.md) and use an OS/container boundary for hostile code.
 

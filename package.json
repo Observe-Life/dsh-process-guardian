@@ -1,6 +1,6 @@
 {
   "name": "dsh-process-guardian",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Process guard for DeepSeek Harness: static text guard plus a BASH_ENV runtime layer that intercepts variable-constructed host termination without replacing the official shell executor (fork of emeryxu1-blip/dsh-process-guardian)",
   "private": false,
   "type": "module",

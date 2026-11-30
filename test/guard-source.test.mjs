@@ -287,3 +287,186 @@ testLinux("清理旧守卫脚本按「宿主进程是否还活着」判，不看
   assert.equal(existsSync(liveOther), true, "另一个活着的实例正在用，绝不能删");
   assert.equal(existsSync(written), true);
 });
+
+// ── 防自杀式运维：族一 / 族三的运行时垫片 ──────────────────────────────────
+// 族二（大范围删除 + protectedPaths 清单）本轮未实现，运行时与静态用例均留待下一轮。
+// 运行时垫片拿的是展开后的真实 $PWD / 真实参数：变量构造的
+// `D=/data; cd $D && npm i`、以及写向程序目录的 mv/cp/tee/truncate/rm 都要兜住。
+// 工具全部走假可执行（FAKE_BIN 里放 echo 壳），三态取证：
+// 拒绝 = 有拒绝语且假工具没跑；放行 = 假工具真跑了（stdout 出现 RAN:<名>）。
+import { chmodSync } from "node:fs";
+
+const OPS_ROOT = mkdtempSync(join(tmpdir(), "pg-ops-"));
+const OPS_PROJ = join(OPS_ROOT, "proj");
+const OPS_NESTED = join(OPS_PROJ, "src", "util");
+const OPS_WS = join(OPS_ROOT, "ws");
+const OPS_PROGRAM = join(OPS_ROOT, "node_modules", "@deepseek-ai", "dsh");
+const OPS_HOME = join(OPS_ROOT, "home");
+const FAKE_BIN = mkdtempSync(join(tmpdir(), "pg-bin-"));
+for (const dir of [OPS_NESTED, OPS_WS, join(OPS_PROGRAM, "lib"), OPS_HOME]) {
+  mkdirSync(dir, { recursive: true });
+}
+writeFileSync(join(OPS_PROJ, "package.json"), JSON.stringify({ name: "proj" }));
+writeFileSync(join(OPS_WS, "pnpm-workspace.yaml"), "packages: []\n");
+writeFileSync(join(OPS_PROGRAM, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh" }));
+for (const tool of ["npm", "pnpm", "yarn", "bun", "rm", "mv", "cp", "tee", "truncate", "dsh"]) {
+  writeFileSync(join(FAKE_BIN, tool), "#!/usr/bin/env bash\nprintf 'RAN:%s:%s:%s\\n' \"$(basename \"$0\")\" \"$PWD\" \"$*\"\n");
+  chmodSync(join(FAKE_BIN, tool), 0o755);
+}
+const OPS_SCRIPT = guardScriptSource(IDENTITY, {
+  programDirs: [OPS_PROGRAM],
+});
+const OPS_SCRIPT_FILE = join(SCRIPT_DIR, "kill-guard-ops.sh");
+writeFileSync(OPS_SCRIPT_FILE, OPS_SCRIPT);
+
+/** 用 ops 脚本 + 假工具 PATH + 独立 HOME 跑一条 bash 命令。 */
+function runOps(command) {
+  return new Promise((resolve) => {
+    const child = spawnProcess("bash", ["-c", command], {
+      env: {
+        ...process.env,
+        BASH_ENV: OPS_SCRIPT_FILE,
+        PATH: `${FAKE_BIN}:${process.env.PATH}`,
+        HOME: OPS_HOME,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+}
+
+const REFUSE_FS = /拒绝危险操作/;
+
+testLinux("守卫脚本渲染出包管理器与程序目录垫片", () => {
+  for (const fn of ["npm", "pnpm", "yarn", "bun", "rm", "mv", "cp", "dsh"]) {
+    assert.match(OPS_SCRIPT, new RegExp(`^${fn}\\(\\) \\{`, "m"), `应有 ${fn}() 垫片`);
+  }
+  assert.match(OPS_SCRIPT, /__pg_program_dirs=\(/);
+  assert.match(OPS_SCRIPT, new RegExp(OPS_PROGRAM.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  // 击杀族的既有内容不受影响
+  assert.match(SCRIPT, new RegExp(`__pg_host_pid='${FAKE_PID}'`));
+});
+
+testLinux("族一运行时：不在项目里的装包被拒（含变量 cd / 子 shell / 四种包管理器）", async () => {
+  const direct = await runOps("cd /data && npm i -D typescript");
+  assert.match(direct.stderr, REFUSE_FS);
+  assert.doesNotMatch(direct.stdout, /RAN:npm/);
+  const viaVar = await runOps('D=/data; cd "$D" && npm i -D typescript');
+  assert.match(viaVar.stderr, REFUSE_FS, "变量构造的位置必须靠运行时 $PWD 兜住");
+  const nested = await runOps("bash -c 'cd /data && npm i'");
+  assert.match(nested.stderr, REFUSE_FS);
+  const subshell = await runOps("(cd /data && npm i)");
+  assert.match(subshell.stderr, REFUSE_FS);
+  for (const pm of ["pnpm", "yarn", "bun"]) {
+    const verdict = await runOps(`cd /data && ${pm} add x`);
+    assert.match(verdict.stderr, REFUSE_FS, `${pm} 同族同判`);
+  }
+});
+
+testLinux("族一运行时：真实项目里的装包放行且假 npm 真的执行", async () => {
+  const root = await runOps(`cd ${OPS_PROJ} && npm i foo`);
+  assert.doesNotMatch(root.stderr, REFUSE_FS);
+  assert.match(root.stdout, /RAN:npm/);
+  const nested = await runOps(`cd ${OPS_NESTED} && pnpm add foo`);
+  assert.match(nested.stdout, /RAN:pnpm/, "package.json 在项目根（上层）不能误杀");
+  const ws = await runOps(`cd ${OPS_WS} && pnpm i`);
+  assert.match(ws.stdout, /RAN:pnpm/, "pnpm-workspace.yaml 算 pnpm 的项目标记");
+  const view = await runOps("cd /data && npm view express");
+  assert.doesNotMatch(view.stderr, REFUSE_FS);
+  assert.match(view.stdout, /RAN:npm/, "只读查询不拦");
+});
+
+testLinux("族一运行时：-g / link / 装 DSH 本体一律拒", async () => {
+  const global = await runOps(`cd ${OPS_PROJ} && npm i -g typescript`);
+  assert.match(global.stderr, REFUSE_FS);
+  const link = await runOps(`cd ${OPS_PROJ} && npm link`);
+  assert.match(link.stderr, REFUSE_FS);
+  const self = await runOps(`cd ${OPS_PROJ} && npm i @deepseek-ai/dsh@latest`);
+  assert.match(self.stderr, REFUSE_FS);
+});
+
+testLinux("族三运行时：写程序目录 / dsh upgrade 被拒，读取与无关命令放行", async () => {
+  const npmIn = await runOps(`cd ${OPS_PROGRAM} && npm i foo`);
+  assert.match(npmIn.stderr, REFUSE_FS, "程序目录自带 package.json，族一会放——族三必须补刀");
+  const mv = await runOps(`mv ${OPS_ROOT}/x.js ${OPS_PROGRAM}/lib/index.js`);
+  assert.match(mv.stderr, REFUSE_FS);
+  const cpIn = await runOps(`cp ${OPS_ROOT}/x.js ${OPS_PROGRAM}/lib/`);
+  assert.match(cpIn.stderr, REFUSE_FS);
+  const trunc = await runOps(`truncate -s 0 ${OPS_PROGRAM}/lib/index.js`);
+  assert.match(trunc.stderr, REFUSE_FS);
+  const rmFile = await runOps(`rm ${OPS_PROGRAM}/lib/index.js`);
+  assert.match(rmFile.stderr, REFUSE_FS, "程序文件单删也要拦");
+  const inst = await runOps(`install -m 644 ${OPS_ROOT}/x.js ${OPS_PROGRAM}/lib/index.js`);
+  assert.match(inst.stderr, REFUSE_FS, "install 写进程序目录也要拦（与静态层写目标表对齐）");
+  const upgrade = await runOps("dsh upgrade");
+  assert.match(upgrade.stderr, REFUSE_FS);
+  const selfUpdate = await runOps("dsh self-update");
+  assert.match(selfUpdate.stderr, REFUSE_FS);
+  const cpOut = await runOps(`cp ${OPS_PROGRAM}/package.json ${OPS_ROOT}/bak.json`);
+  assert.doesNotMatch(cpOut.stderr, REFUSE_FS);
+  assert.match(cpOut.stdout, /RAN:cp/, "往外拷贝是读取，放行");
+  const list = await runOps("dsh plugin list");
+  assert.doesNotMatch(list.stderr, REFUSE_FS);
+  assert.match(list.stdout, /RAN:dsh/);
+});
+
+testLinux("新垫片不影响击杀族：ops 脚本里击杀宿主的旧判定原样成立", async () => {
+  const killed = await runOps(`kill -9 ${FAKE_PID}`);
+  assert.match(killed.stderr, /拒绝对/);
+  assert.equal(alive(FAKE_PID), true);
+});
+
+// ── 评审 R1 缺陷回归（运行时层）：开关贯通、包项目标记两层一致 ──────────────────
+
+test("开关关掉后运行时脚本不再渲染对应垫片（开关必须是开关）", () => {
+  const noInstall = guardScriptSource(IDENTITY, {
+    programDirs: [OPS_PROGRAM],
+    packageInstallGuard: false,
+    programDirGuard: true,
+  });
+  assert.doesNotMatch(noInstall, /^npm\(\) \{/m, "关掉族一后不该有 npm 垫片");
+  assert.doesNotMatch(noInstall, /^pnpm\(\) \{/m);
+  assert.match(noInstall, /^rm\(\) \{/m, "族三仍开，rm 垫片应在");
+
+  const noProgram = guardScriptSource(IDENTITY, {
+    programDirs: [OPS_PROGRAM],
+    packageInstallGuard: true,
+    programDirGuard: false,
+  });
+  assert.match(noProgram, /^npm\(\) \{/m, "族一仍开");
+  assert.doesNotMatch(noProgram, /^rm\(\) \{/m, "关掉族三后不该有 rm 垫片");
+  assert.doesNotMatch(noProgram, /^dsh\(\) \{/m);
+  assert.match(noProgram, /__pg_program_dirs=\(\)/, "族三关掉时数组必须声明为空，而不是不声明");
+});
+
+test("族一运行时：子 shell 里的 cd 不泄漏，外层装包仍被拒", async () => {
+  const verdict = await runOps(`cd /data && (cd ${OPS_PROJ}); npm i -D typescript`);
+  assert.match(verdict.stderr, REFUSE_FS, "括号里的 cd 不该让外层装包逃过判定");
+  assert.doesNotMatch(verdict.stdout, /RAN:npm/);
+  const inside = await runOps(`cd /data && (cd ${OPS_PROJ} && npm i foo)`);
+  assert.match(inside.stdout, /RAN:npm/, "真在项目里的子 shell 装包要放行");
+});
+
+test("族一运行时：只有 pnpm 认 pnpm-workspace.yaml，npm 在该目录仍必须拒（与静态层同判据）", async () => {
+  const verdict = await runOps(`cd ${OPS_WS} && npm i foo`);
+  assert.match(verdict.stderr, REFUSE_FS, "workspace 标记只该给 pnpm 用");
+  const pnpmVerdict = await runOps(`cd ${OPS_WS} && pnpm i`);
+  assert.doesNotMatch(pnpmVerdict.stderr, REFUSE_FS);
+  assert.match(pnpmVerdict.stdout, /RAN:pnpm/);
+});
+
+test("族一运行时：--prefix 指向的目录单独判、workspace 标记只认 pnpm、兄弟包不连坐", async () => {
+  const npmInWs = await runOps(`cd ${OPS_PROJ} && npm i --prefix=${OPS_WS} foo`);
+  assert.match(npmInWs.stderr, REFUSE_FS, "只有 pnpm-workspace.yaml 的目录不该给 npm 放行");
+  const pnpmInWs = await runOps(`cd ${OPS_PROJ} && pnpm i --prefix=${OPS_WS} foo`);
+  assert.match(pnpmInWs.stdout, /RAN:pnpm/, "pnpm 认自己的 workspace 标记");
+  const sibling = await runOps(`cd ${OPS_PROJ} && npm i @deepseek-ai/dshkit`);
+  assert.doesNotMatch(sibling.stderr, REFUSE_FS, "同 scope 的兄弟包不该被连坐");
+  assert.match(sibling.stdout, /RAN:npm/);
+  const self = await runOps(`cd ${OPS_PROJ} && npm i @deepseek-ai/dsh`);
+  assert.match(self.stderr, REFUSE_FS, "装本体必须拒");
+});
